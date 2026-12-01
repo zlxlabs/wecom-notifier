@@ -2,6 +2,7 @@
 企业微信通知器 - 主类
 """
 import hashlib
+import threading
 from typing import Optional, List, Dict, Union, TYPE_CHECKING
 
 from wecom_notifier.core.logger import get_logger
@@ -86,6 +87,8 @@ class WeComNotifier:
         # 组件
         self.sender = Sender(retry_config=self.retry_config)
         self.segmenter = MessageSegmenter()
+        self._lock = threading.RLock()
+        self._stopped = False
 
         # 全局RateLimiter字典（URL → RateLimiter映射）
         # 确保同一个URL在单webhook和多webhook模式下共享同一个限制器
@@ -197,16 +200,20 @@ class WeComNotifier:
         Raises:
             InvalidParameterError: 参数错误
         """
-        # 准备图片数据
-        base64_data, md5_value = Sender.prepare_image(image_path, image_base64)
+        message = Message(content=None, msg_type=MSG_TYPE_IMAGE, mention_all=mention_all)
+        with self._lock:
+            if self._stopped:
+                return self._stopped_result(message)
 
-        message = Message(
-            content=(base64_data, md5_value),
-            msg_type=MSG_TYPE_IMAGE,
-            mention_all=mention_all
-        )
-
+        # 不持锁读取图片；发送入口会重新检查是否已停止。
+        message.content = Sender.prepare_image(image_path, image_base64)
         return self._send_message(webhook_url, message, async_send)
+
+    @staticmethod
+    def _stopped_result(message: Message) -> SendResult:
+        result = SendResult(message.id)
+        result.mark_failed("Notifier has been stopped")
+        return result
 
     def _send_message(
             self,
@@ -225,59 +232,17 @@ class WeComNotifier:
         Returns:
             SendResult: 发送结果对象
         """
-        # 根据类型选择模式
-        if isinstance(webhook_url, str):
-            # 单webhook模式
-            return self._send_single(webhook_url, message, async_send)
-        elif isinstance(webhook_url, list):
-            # 多webhook池模式
-            if not webhook_url:
-                raise InvalidParameterError("webhook_url list cannot be empty")
-            return self._send_pool(webhook_url, message, async_send)
-        else:
-            raise InvalidParameterError("webhook_url must be str or list")
-
-    def _send_single(self, webhook_url: str, message: Message, async_send: bool) -> SendResult:
-        """
-        单webhook模式发送
-
-        Args:
-            webhook_url: Webhook地址
-            message: 消息对象
-            async_send: 是否异步发送
-
-        Returns:
-            SendResult: 发送结果对象
-        """
-        # 获取或创建webhook管理器
-        manager = self._get_or_create_manager(webhook_url)
-
-        # 将消息加入队列
-        result = manager.enqueue(message)
-
-        # 如果是同步发送，等待结果
-        if not async_send:
-            result.wait()
-
-        return result
-
-    def _send_pool(self, webhook_urls: List[str], message: Message, async_send: bool) -> SendResult:
-        """
-        多webhook池模式发送
-
-        Args:
-            webhook_urls: Webhook地址列表
-            message: 消息对象
-            async_send: 是否异步发送
-
-        Returns:
-            SendResult: 发送结果对象
-        """
-        # 获取或创建池
-        pool = self._get_or_create_pool(webhook_urls)
-
-        # 将消息加入队列
-        result = pool.enqueue(message)
+        with self._lock:
+            if self._stopped:
+                return self._stopped_result(message)
+            if isinstance(webhook_url, str):
+                result = self._get_or_create_manager(webhook_url).enqueue(message)
+            elif isinstance(webhook_url, list):
+                if not webhook_url:
+                    raise InvalidParameterError("webhook_url list cannot be empty")
+                result = self._get_or_create_pool(webhook_url).enqueue(message)
+            else:
+                raise InvalidParameterError("webhook_url must be str or list")
 
         # 如果是同步发送，等待结果
         if not async_send:
@@ -295,21 +260,17 @@ class WeComNotifier:
         Returns:
             WebhookManager: Webhook管理器
         """
-        if webhook_url not in self.webhook_managers:
-            # 获取或创建全局RateLimiter
-            rate_limiter = self._get_or_create_rate_limiter(webhook_url)
-
-            # 创建新的管理器
-            manager = WebhookManager(
-                webhook_url=webhook_url,
-                sender=self.sender,
-                segmenter=self.segmenter,
-                rate_limiter=rate_limiter,
-                content_moderator=self.content_moderator
-            )
-            self.webhook_managers[webhook_url] = manager
-
-        return self.webhook_managers[webhook_url]
+        with self._lock:
+            if webhook_url not in self.webhook_managers:
+                rate_limiter = self._get_or_create_rate_limiter(webhook_url)
+                self.webhook_managers[webhook_url] = WebhookManager(
+                    webhook_url=webhook_url,
+                    sender=self.sender,
+                    segmenter=self.segmenter,
+                    rate_limiter=rate_limiter,
+                    content_moderator=self.content_moderator
+                )
+            return self.webhook_managers[webhook_url]
 
     def _get_or_create_rate_limiter(self, webhook_url: str) -> RateLimiter:
         """
@@ -321,10 +282,10 @@ class WeComNotifier:
         Returns:
             RateLimiter: 频率限制器
         """
-        if webhook_url not in self.rate_limiters:
-            self.rate_limiters[webhook_url] = RateLimiter()
-
-        return self.rate_limiters[webhook_url]
+        with self._lock:
+            if webhook_url not in self.rate_limiters:
+                self.rate_limiters[webhook_url] = RateLimiter()
+            return self.rate_limiters[webhook_url]
 
     def _get_or_create_pool(self, webhook_urls: List[str]) -> WeComWebhookPool:
         """
@@ -339,24 +300,19 @@ class WeComNotifier:
         # 生成池的唯一key
         pool_key = self._make_pool_key(webhook_urls)
 
-        if pool_key not in self.webhook_pools:
-            # 创建资源列表
-            resources = []
-            for url in webhook_urls:
-                rate_limiter = self._get_or_create_rate_limiter(url)
-                resource = WebhookResource(url, rate_limiter)
-                resources.append(resource)
-
-            # 创建池
-            pool = WeComWebhookPool(
-                resources=resources,
-                sender=self.sender,
-                segmenter=self.segmenter,
-                content_moderator=self.content_moderator
-            )
-            self.webhook_pools[pool_key] = pool
-
-        return self.webhook_pools[pool_key]
+        with self._lock:
+            if pool_key not in self.webhook_pools:
+                resources = [
+                    WebhookResource(url, self._get_or_create_rate_limiter(url))
+                    for url in webhook_urls
+                ]
+                self.webhook_pools[pool_key] = WeComWebhookPool(
+                    resources=resources,
+                    sender=self.sender,
+                    segmenter=self.segmenter,
+                    content_moderator=self.content_moderator
+                )
+            return self.webhook_pools[pool_key]
 
     @staticmethod
     def _make_pool_key(webhook_urls: List[str]) -> str:
@@ -375,11 +331,17 @@ class WeComNotifier:
 
     def stop_all(self):
         """停止所有Webhook管理器和池"""
-        for manager in self.webhook_managers.values():
-            manager.stop()
+        with self._lock:
+            self._stopped = True
+            workers = [*self.webhook_managers.values(), *self.webhook_pools.values()]
+        for worker in workers:
+            worker.stop()
 
-        for pool in self.webhook_pools.values():
-            pool.stop()
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.stop_all()
 
     def __del__(self):
         """析构函数"""

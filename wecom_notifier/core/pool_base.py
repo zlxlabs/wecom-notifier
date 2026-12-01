@@ -82,8 +82,8 @@ class WebhookPoolBase(ABC):
         # 消息队列
         self.message_queue: queue.Queue = queue.Queue()
 
-        # 结果字典
-        self.results: dict = {}
+        self._pending_results = set()
+        self._lock = threading.Lock()
 
         # 停止标志
         self._stop_flag = threading.Event()
@@ -108,8 +108,12 @@ class WebhookPoolBase(ABC):
             SendResult: 发送结果对象
         """
         result = SendResult(message.id)
-        self.results[message.id] = result
-        self.message_queue.put(message)
+        with self._lock:
+            if self._stop_flag.is_set():
+                result.mark_failed("Notifier has been stopped")
+                return result
+            self._pending_results.add(result)
+            self.message_queue.put((message, result))
 
         self.logger.debug(f"Message {message.id} enqueued to pool (type={message.msg_type})")
         return result
@@ -118,25 +122,32 @@ class WebhookPoolBase(ABC):
         """调度线程 - 串行处理消息"""
         self.logger.info("WebhookPoolBase scheduler thread started")
 
-        while not self._stop_flag.is_set():
+        while True:
+            item = self.message_queue.get()
             try:
-                message = self.message_queue.get(timeout=1)
-            except queue.Empty:
-                continue
-
-            try:
-                self._process_message(message)
-            except Exception as e:
-                self.logger.error(
-                    f"Error processing message {message.id} ({type(e).__name__})"
-                )
-                result = self.results.get(message.id)
-                if result:
-                    result.mark_failed(f"Internal error ({type(e).__name__})")
+                if item is None:
+                    return
+                message, result = item
+                if result.wait(0):
+                    continue
+                try:
+                    error = self._process_message(message, result)
+                except Exception as e:
+                    self.logger.error(
+                        f"Error processing message {message.id} ({type(e).__name__})"
+                    )
+                    error = f"Internal error ({type(e).__name__})"
+                with self._lock:
+                    if result in self._pending_results:
+                        self._pending_results.remove(result)
+                        if error is None:
+                            result.mark_success()
+                        else:
+                            result.mark_failed(error)
             finally:
                 self.message_queue.task_done()
 
-    def _process_message(self, message: Message):
+    def _process_message(self, message: Message, result: SendResult) -> Optional[str]:
         """
         处理单条消息（通用流程）
 
@@ -146,19 +157,13 @@ class WebhookPoolBase(ABC):
         3. 发送每个分段
         4. 平台特定后处理
         """
-        result = self.results.get(message.id)
-        if not result:
-            self.logger.error(f"Result not found for message {message.id}")
-            return
-
         self.logger.info(f"Processing message {message.id} in pool (type={message.msg_type})")
 
         # 1. 分段：本地不可行计划在任何发送前显式失败。
         try:
             segments = self._get_segments(message)
         except MessageSegmentOversizeError as error:
-            result.mark_failed(str(error))
-            return
+            return str(error)
         total_segments = len(segments)
 
         self.logger.debug(f"Message {message.id} split into {total_segments} segments")
@@ -171,12 +176,9 @@ class WebhookPoolBase(ABC):
             try:
                 moderated_result = self._moderate_segments(message, segments)
             except MessageSegmentOversizeError as error:
-                result.mark_failed(str(error))
-                return
+                return str(error)
             if moderated_result is None:
-                # 被拒绝
-                result.mark_failed("Content blocked by moderator")
-                return
+                return "Content blocked by moderator"
             segments = moderated_result
             total_segments = len(segments)
 
@@ -190,8 +192,7 @@ class WebhookPoolBase(ABC):
                 webhook = self._select_best_webhook()
             except AllWebhooksUnavailableError as e:
                 self.logger.error(f"All webhooks unavailable for message {message.id}")
-                result.mark_failed(str(e))
-                return
+                return str(e)
 
             # 频率控制
             webhook.rate_limiter.acquire()
@@ -230,11 +231,7 @@ class WebhookPoolBase(ABC):
                         f"Segment {i + 1}/{total_segments} failed on all webhooks "
                         f"for message {message.id}"
                     )
-                    result.mark_failed(
-                        f"Segment {i + 1}/{total_segments} failed on all webhooks: "
-                        f"{safe_error}"
-                    )
-                    return
+                    return f"Segment {i + 1}/{total_segments} failed on all webhooks: {safe_error}"
 
             # 分段间延迟
             if i < total_segments - 1:
@@ -243,8 +240,7 @@ class WebhookPoolBase(ABC):
         # 4. 平台特定后处理
         post_success = self._post_send_hook(message, used_webhooks)
         if not post_success:
-            result.mark_failed("Post-send hook failed")
-            return
+            return "Post-send hook failed"
 
         # 所有分段发送成功
         self.logger.info(
@@ -254,7 +250,7 @@ class WebhookPoolBase(ABC):
 
         result.used_webhooks = list(used_webhooks)
         result.segment_count = total_segments
-        result.mark_success()
+        return None
 
     def _get_segments(self, message: Message) -> List[SegmentInfo]:
         """
@@ -470,8 +466,16 @@ class WebhookPoolBase(ABC):
     def stop(self):
         """停止池"""
         self.logger.info("Stopping WebhookPool")
-        self._stop_flag.set()
+        with self._lock:
+            if not self._stop_flag.is_set():
+                self._stop_flag.set()
+                self.message_queue.put(None)  # 哨兵排在所有已接受的消息后面
         self.scheduler_thread.join(timeout=5)
+        if self.scheduler_thread.is_alive():
+            with self._lock:
+                for result in self._pending_results:
+                    result.mark_failed("Worker stopped before message completed")
+                self._pending_results.clear()
 
     def __del__(self):
         """析构函数"""
