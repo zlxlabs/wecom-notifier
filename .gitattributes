@@ -1,0 +1,2 @@
+wecom_notifier/core/moderation/filter.py whitespace=cr-at-eol
+wecom_notifier/core/moderation/strategies.py whitespace=cr-at-eol

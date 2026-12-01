@@ -15,8 +15,8 @@ class SensitiveWordMatch:
         """
         Args:
             word: 匹配到的敏感词
-            start_pos: 起始位置
-            end_pos: 结束位置
+            start_pos: 原文起始位置（inclusive）
+            end_pos: 原文结束位置（exclusive）
         """
         self.word = word
         self.start_pos = start_pos
@@ -67,8 +67,8 @@ class ContentFilter:
             if not word:
                 continue
             word_lower = word.lower()
-            # 存储小写版本作为key，原始词作为value
-            self.automaton.add_word(word_lower, word)
+            # 存储原始词与归一化后的长度，匹配坐标基于小写版本
+            self.automaton.add_word(word_lower, (word, len(word_lower)))
 
         # 构建自动机
         self.automaton.make_automaton()
@@ -95,17 +95,17 @@ class ContentFilter:
 
         matches = []
         content_lower = content.lower()
+        original_positions = []
+        if len(content_lower) != len(content):
+            # 小写展开的每个码点都指向生成它的原文字符，例如 İ → i + U+0307。
+            for pos, char in enumerate(content):
+                original_positions.extend([pos] * len(char.lower()))
 
-        # 使用AC自动机查找所有匹配
-        for end_pos, original_word in self.automaton.iter(content_lower):
-            # end_pos 是匹配结束位置（inclusive）
-            start_pos = end_pos - len(original_word) + 1
-            match = SensitiveWordMatch(
-                word=original_word,
-                start_pos=start_pos,
-                end_pos=end_pos + 1  # 转换为exclusive
-            )
-            matches.append(match)
+        for end, (original_word, word_length) in self.automaton.iter(content_lower):
+            start = end - word_length + 1
+            if original_positions:
+                start, end = original_positions[start], original_positions[end]
+            matches.append(SensitiveWordMatch(original_word, start, end + 1))
 
         if matches:
             self.logger.debug(f"Detected {len(matches)} sensitive word(s) in content")
