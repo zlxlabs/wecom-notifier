@@ -1,4 +1,6 @@
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 
 import pytest
 import requests
@@ -40,6 +42,60 @@ def test_sensitive_loggers_keep_writing_to_their_own_files(tmp_path):
     ):
         records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         assert [(record["message_id"], record["original_content"]) for record in records] == expected
+
+
+def test_same_path_loggers_rotate_like_single_instance(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    expected = [["01", "02"], ["03", "04"]]
+    for name, shared in (("single.log", False), ("shared.log", True)):
+        path = tmp_path / name
+        a = SensitiveMessageLogger(name, max_bytes=400, backup_count=1)
+        a.log_sensitive_message("01", "sensitive", ["sensitive"], "block", "text")
+        a.log_sensitive_message("02", "sensitive", ["sensitive"], "block", "text")
+        b = SensitiveMessageLogger(str(path), max_bytes=400, backup_count=1) if shared else a
+        b.log_sensitive_message("03", "sensitive", ["sensitive"], "block", "text")
+        a.log_sensitive_message("04", "sensitive", ["sensitive"], "block", "text")
+
+        assert [
+            [json.loads(line)["message_id"] for line in log.read_text(encoding="utf-8").splitlines()]
+            for log in (path.with_suffix(".log.1"), path)
+        ] == expected
+        assert a.logger is b.logger
+        assert sum(isinstance(h, RotatingFileHandler) for h in a.logger.handlers) == 1
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["closed", "removed"])
+def test_same_path_logger_replaces_inactive_handler(tmp_path, removed):
+    path = str(tmp_path / f"audit-{removed}.log")
+    a = SensitiveMessageLogger(path)
+    (old_handler,) = (h for h in a.logger.handlers if isinstance(h, RotatingFileHandler))
+    if removed:
+        a.logger.removeHandler(old_handler)
+    else:
+        old_handler.close()
+
+    b = SensitiveMessageLogger(path)
+    (new_handler,) = (h for h in b.logger.handlers if isinstance(h, RotatingFileHandler))
+    assert new_handler is not old_handler
+    assert a.logger is b.logger
+    old_handler.close()
+
+
+def test_logging_disable_updates_warmed_audit_logger(tmp_path):
+    path = tmp_path / "audit.log"
+    audit = SensitiveMessageLogger(str(path))
+    audit.log_sensitive_message("before", "sensitive", ["sensitive"], "block", "text")
+    previous_disable = logging.root.manager.disable
+    try:
+        logging.disable(logging.CRITICAL)
+        audit.log_sensitive_message("disabled", "sensitive", ["sensitive"], "block", "text")
+    finally:
+        logging.disable(previous_disable)
+    audit.log_sensitive_message("after", "sensitive", ["sensitive"], "block", "text")
+
+    assert [
+        json.loads(line)["message_id"] for line in path.read_text(encoding="utf-8").splitlines()
+    ] == ["before", "after"]
 
 
 @pytest.mark.parametrize(
