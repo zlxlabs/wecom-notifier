@@ -42,7 +42,7 @@ class SensitiveMessageLogger:
         self.max_bytes = max_bytes
         self.backup_count = backup_count
 
-        canonical_path = os.path.abspath(str(self.log_file))
+        canonical_path = os.path.realpath(str(self.log_file))
         path_id = sha256(os.fsencode(canonical_path)).hexdigest()[:16]
         with _logger_init_lock:
             self.logger = logging.getLogger(f"wecom_notifier.sensitive_messages.{path_id}")
@@ -55,6 +55,8 @@ class SensitiveMessageLogger:
                     # 轮转期间 stream 也会短暂为 None，须持有处理器锁再检查。
                     with handler.lock:
                         if handler.stream is not None:
+                            self.max_bytes = handler.maxBytes
+                            self.backup_count = handler.backupCount
                             return
                     self.logger.removeHandler(handler)
 

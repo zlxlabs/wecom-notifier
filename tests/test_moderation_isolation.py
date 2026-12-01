@@ -64,6 +64,37 @@ def test_same_path_loggers_rotate_like_single_instance(tmp_path, monkeypatch):
         assert sum(isinstance(h, RotatingFileHandler) for h in a.logger.handlers) == 1
 
 
+def test_directory_symlink_loggers_share_rotation(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    path = real / "audit.log"
+    a = SensitiveMessageLogger(str(path), max_bytes=400, backup_count=1)
+    a.log_sensitive_message("01", "sensitive", ["sensitive"], "block", "text")
+    a.log_sensitive_message("02", "sensitive", ["sensitive"], "block", "text")
+    b = SensitiveMessageLogger(str(alias / path.name), max_bytes=400, backup_count=1)
+    b.log_sensitive_message("03", "sensitive", ["sensitive"], "block", "text")
+    a.log_sensitive_message("04", "sensitive", ["sensitive"], "block", "text")
+
+    assert [
+        [json.loads(line)["message_id"] for line in log.read_text(encoding="utf-8").splitlines()]
+        for log in (path.with_suffix(".log.1"), path)
+    ] == [["01", "02"], ["03", "04"]]
+    assert a.logger is b.logger
+    assert sum(isinstance(h, RotatingFileHandler) for h in a.logger.handlers) == 1
+
+
+def test_reused_handler_reports_effective_rotation_parameters(tmp_path):
+    path = str(tmp_path / "audit.log")
+    SensitiveMessageLogger(path, max_bytes=4096, backup_count=5)
+    second = SensitiveMessageLogger(path, max_bytes=400, backup_count=1)
+
+    info = second.get_log_file_info()
+    assert info["max_bytes"] == 4096
+    assert info["backup_count"] == 5
+
+
 @pytest.mark.parametrize("removed", [False, True], ids=["closed", "removed"])
 def test_same_path_logger_replaces_inactive_handler(tmp_path, removed):
     path = str(tmp_path / f"audit-{removed}.log")
