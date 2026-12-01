@@ -254,6 +254,9 @@ class FeishuSender:
                     headers={"Content-Type": "application/json"}
                 )
 
+                if not 200 <= response.status_code < 300:
+                    return False, f"HTTP {response.status_code}"
+
                 result = response.json()
                 code = result.get("code", result.get("StatusCode"))
                 safe_code = code if type(code) is int else "unknown"
