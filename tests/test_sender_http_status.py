@@ -13,48 +13,31 @@ FEISHU_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fake"
 FEISHU_PAYLOAD = {"msg_type": "text", "content": {"text": CONTENT}}
 
 
-@pytest.mark.parametrize(
-    "notifier_type,url,payload,success_body,rejected_body",
-    [
-        pytest.param(
+@pytest.fixture(params=[
+    pytest.param(
+        (
             WeComNotifier,
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fake",
             {"msgtype": "text", "text": {"content": CONTENT}},
             {"errcode": 0, "errmsg": "ok"},
             {"errcode": 93000},
-            id="wecom",
         ),
-        pytest.param(
-            FeishuNotifier, FEISHU_URL, FEISHU_PAYLOAD,
-            {"code": 0}, {"code": 9499}, id="feishu",
-        ),
-        pytest.param(
-            FeishuNotifier, FEISHU_URL, FEISHU_PAYLOAD,
-            {"StatusCode": 0}, {"StatusCode": 9499}, id="feishu-legacy",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "status_code,body_kind",
-    [
-        (503, "success"),
-        (503, "not-json"),
-        (199, "success"),
-        (300, "success"),
-        (200, "success"),
-        (299, "success"),
-        (200, "rejected"),
-    ],
-)
-def test_send_text_requires_http_and_business_success(
-    monkeypatch, notifier_type, url, payload, success_body, rejected_body,
-    status_code, body_kind,
-):
-    bodies = {
-        "success": json.dumps(success_body).encode("utf-8"),
-        "rejected": json.dumps(rejected_body).encode("utf-8"),
-        "not-json": b"gateway unavailable",
-    }
+        id="wecom",
+    ),
+    pytest.param(
+        (FeishuNotifier, FEISHU_URL, FEISHU_PAYLOAD, {"code": 0}, {"code": 9499}),
+        id="feishu",
+    ),
+    pytest.param(
+        (FeishuNotifier, FEISHU_URL, FEISHU_PAYLOAD, {"StatusCode": 0}, {"StatusCode": 9499}),
+        id="feishu-legacy",
+    ),
+])
+def platform(request):
+    return request.param
+
+
+def _send_text_and_check_request(monkeypatch, notifier_type, url, payload, status_code, response_body):
     prepared = []
 
     def send(_session, request, **_kwargs):
@@ -63,7 +46,7 @@ def test_send_text_requires_http_and_business_success(
         response.status_code = status_code
         response.url = request.url
         response.request = request
-        response._content = bodies[body_kind]
+        response._content = response_body
         return response
 
     monkeypatch.setattr(requests.sessions.Session, "send", send)
@@ -79,13 +62,37 @@ def test_send_text_requires_http_and_business_success(
     assert request.url == url
     assert isinstance(request.body, bytes)
     assert json.loads(request.body) == payload
+    return result
 
-    if status_code in (199, 300, 503):
-        assert result.is_success() is False
-        assert result.error and f"HTTP {status_code}" in result.error
-    elif body_kind == "rejected":
-        assert result.is_success() is False
-        assert result.error and str(next(iter(rejected_body.values()))) in result.error
-    else:
-        assert result.is_success() is True
+
+@pytest.mark.parametrize(
+    "status_code,body_kind",
+    [(503, "success"), (503, "not-json"), (199, "success"), (300, "success")],
+)
+def test_send_text_requires_http_and_business_success(monkeypatch, platform, status_code, body_kind):
+    notifier_type, url, payload, success_body, _ = platform
+    body = (
+        json.dumps(success_body).encode("utf-8") if body_kind == "success" else b"gateway unavailable"
+    )
+    result = _send_text_and_check_request(monkeypatch, notifier_type, url, payload, status_code, body)
+
+    assert result.is_success() is False
+    assert result.error and f"HTTP {status_code}" in result.error
+
+
+@pytest.mark.parametrize(
+    "status_code,business_success",
+    [(200, True), (299, True), (200, False)],
+)
+def test_send_text_2xx_keeps_business_code_semantics(
+    monkeypatch, platform, status_code, business_success,
+):
+    notifier_type, url, payload, success_body, rejected_body = platform
+    body = json.dumps(success_body if business_success else rejected_body).encode("utf-8")
+    result = _send_text_and_check_request(monkeypatch, notifier_type, url, payload, status_code, body)
+
+    assert result.is_success() is business_success
+    if business_success:
         assert result.error is None
+    else:
+        assert result.error and str(next(iter(rejected_body.values()))) in result.error
