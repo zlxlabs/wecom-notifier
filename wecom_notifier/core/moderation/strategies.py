@@ -86,20 +86,24 @@ class ReplaceStrategy(ModerationStrategy):
         if not matches:
             return content
 
-        # 按位置从后往前排序，避免替换时位置偏移
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
+        spans = sorted((match.start_pos, match.end_pos) for match in matches)
+        merged = []
+        for start, end in spans:
+            if merged and start < merged[-1][1]:
+                previous_start, previous_end = merged[-1]
+                merged[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged.append((start, end))
 
-        result = content
-        for match in sorted_matches:
-            # 替换敏感词
-            result = (
-                result[:match.start_pos] +
-                self.replacement +
-                result[match.end_pos:]
-            )
+        parts = []
+        cursor = 0
+        for start, end in merged:
+            parts.extend((content[cursor:start], self.replacement))
+            cursor = end
+        parts.append(content[cursor:])
 
         logger.info(f"Replaced {len(matches)} sensitive word(s)")
-        return result
+        return "".join(parts)
 
 
 class PinyinReverseStrategy(ModerationStrategy):
