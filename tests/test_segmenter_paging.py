@@ -81,12 +81,13 @@ def test_reviewed_code_pages_keep_standalone_fences():
 
     # Both blocks would fit in a single page if their boundary were discarded.
     pages = segmenter._segment_reviewed(reviewed, "markdown", budget=200)
-    blocks = [page.content.splitlines() for page in pages]
+    blocks = [page.content.split("\n") for page in pages]
     assert len(blocks) == 2
     bodies = []
     for index, (page, lines) in enumerate(zip(pages, blocks), 1):
-        marker, opening, body, closing = lines
+        marker, opening, *body, closing = lines
         assert (marker, opening, closing) == (f"(Page {index}/2)", "```python", "```")
         assert len(page.content.encode("utf-8")) <= 200
-        bodies.append(body)
-    assert "".join(bodies) == code
+        bodies.append("\n".join(body))
+    # The last body still includes the original LF before the closing fence.
+    assert "".join(bodies) == code + "\n"
