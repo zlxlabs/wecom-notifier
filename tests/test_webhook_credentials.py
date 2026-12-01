@@ -38,6 +38,8 @@ def diagnostic_output():
 
 
 class _Response:
+    status_code = 200
+
     def __init__(self, payload):
         self.payload = payload
 

@@ -196,6 +196,9 @@ class Sender:
                     headers={"Content-Type": "application/json"}
                 )
 
+                if not 200 <= response.status_code < 300:
+                    return False, f"HTTP {response.status_code}"
+
                 # 企微API返回格式: {"errcode": 0, "errmsg": "ok"}
                 result = response.json()
 
