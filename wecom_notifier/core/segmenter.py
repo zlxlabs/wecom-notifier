@@ -62,7 +62,7 @@ class MessageSegmenter:
     ) -> List[SegmentInfo]:
         """去掉仅由页码元数据确认的本库前缀，再对审核结果统一分页。"""
         contents = [self._review_content(segment) for segment in segments]
-        return self._segment_contents(["".join(contents)], msg_type, budget, measure)
+        return self._segment_contents(contents, msg_type, budget, measure)
 
     def _segment_contents(self, contents: List[str], msg_type: str, budget: int, measure=None) -> List[SegmentInfo]:
         """对多个已审核原分段共享一个最终页数；不改变审核边界或次数。"""
@@ -93,7 +93,10 @@ class MessageSegmenter:
                     if measure(content) > payload_budget:
                         raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: unsupported message type")
                     chunks.append(content)
-            if len(chunks) == page_guess:
+            # A smaller actual count needs no wider marker. Only grow the
+            # guess; equal prefix widths yield the same chunks, so a pass
+            # with unchanged width after growth must finish.
+            if len(chunks) <= page_guess:
                 return self._mark_segments(chunks, budget, measure)
             page_guess = len(chunks)
 
