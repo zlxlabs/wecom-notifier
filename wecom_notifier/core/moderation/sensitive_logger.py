@@ -42,14 +42,9 @@ class SensitiveMessageLogger:
         if log_dir and not os.path.exists(log_dir):
             os.makedirs(log_dir, exist_ok=True)
 
-        # 创建独立的 logger
-        self.logger = logging.getLogger('wecom_sensitive_messages')
-        self.logger.setLevel(logging.INFO)
+        # 直接创建实例私有的 logger，不注册到全局 logger 表。
+        self.logger = logging.Logger('wecom_sensitive_messages', logging.INFO)
         self.logger.propagate = False  # 不传播到父logger
-
-        # 如果已经有handler，先清除（避免重复添加）
-        if self.logger.handlers:
-            self.logger.handlers.clear()
 
         # 添加 RotatingFileHandler
         handler = RotatingFileHandler(

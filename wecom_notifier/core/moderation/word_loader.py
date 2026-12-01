@@ -3,6 +3,7 @@
 
 从URL加载敏感词列表，支持本地缓存
 """
+import hashlib
 import json
 import os
 from datetime import datetime
@@ -26,10 +27,13 @@ class SensitiveWordLoader:
                 - url_timeout: int - URL请求超时（秒）
         """
         self.logger = get_logger()
-        self.urls = config.get("sensitive_word_urls", [])
+        self.urls = tuple(config.get("sensitive_word_urls", []))
         self.cache_dir = config.get("cache_dir", ".wecom_cache")
         self.timeout = config.get("url_timeout", 10)
-        self.cache_file = os.path.join(self.cache_dir, "sensitive_words.json")
+        # 按完整 URL 列表派生缓存键，不受配置中的 URL 顺序影响。
+        sources = json.dumps(sorted(self.urls)).encode("utf-8")
+        source_key = hashlib.sha256(sources).hexdigest()
+        self.cache_file = os.path.join(self.cache_dir, f"sensitive_words_{source_key}.json")
 
     def load(self) -> List[str]:
         """
