@@ -6,9 +6,14 @@
 import json
 import logging
 import os
+import threading
 from datetime import datetime
+from hashlib import sha256
 from logging.handlers import RotatingFileHandler
 from typing import List
+
+
+_logger_init_lock = threading.Lock()
 
 
 class SensitiveMessageLogger:
@@ -37,39 +42,36 @@ class SensitiveMessageLogger:
         self.max_bytes = max_bytes
         self.backup_count = backup_count
 
-        # 确保日志目录存在
-        log_dir = os.path.dirname(log_file)
-        if log_dir and not os.path.exists(log_dir):
-            os.makedirs(log_dir, exist_ok=True)
+        canonical_path = os.path.realpath(str(self.log_file))
+        path_id = sha256(os.fsencode(canonical_path)).hexdigest()[:16]
+        with _logger_init_lock:
+            self.logger = logging.getLogger(f"wecom_notifier.sensitive_messages.{path_id}")
+            self.logger.setLevel(logging.INFO)
+            self.logger.propagate = False
 
-        # 创建独立的 logger
-        self.logger = logging.getLogger('wecom_sensitive_messages')
-        self.logger.setLevel(logging.INFO)
-        self.logger.propagate = False  # 不传播到父logger
+            # 同一路径只有一个句柄负责写入和轮转，沿用活跃句柄的轮转配置。
+            for handler in self.logger.handlers[:]:
+                if isinstance(handler, RotatingFileHandler) and handler.baseFilename == canonical_path:
+                    # 轮转期间 stream 也会短暂为 None，须持有处理器锁再检查。
+                    with handler.lock:
+                        if handler.stream is not None:
+                            self.max_bytes = handler.maxBytes
+                            self.backup_count = handler.backupCount
+                            return
+                    self.logger.removeHandler(handler)
 
-        # 如果已经有handler，先清除（避免重复添加）
-        if self.logger.handlers:
-            self.logger.handlers.clear()
+            os.makedirs(os.path.dirname(canonical_path), exist_ok=True)
+            handler = RotatingFileHandler(
+                canonical_path, maxBytes=max_bytes, backupCount=backup_count, encoding='utf-8'
+            )
+            handler.setFormatter(logging.Formatter('%(message)s'))
+            self.logger.addHandler(handler)
 
-        # 添加 RotatingFileHandler
-        handler = RotatingFileHandler(
-            log_file,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding='utf-8'
-        )
-
-        # 设置格式（只输出消息本身，不要时间戳等前缀，因为我们用JSON格式）
-        formatter = logging.Formatter('%(message)s')
-        handler.setFormatter(formatter)
-
-        self.logger.addHandler(handler)
-
-        # 设置文件权限（仅所有者可读写）
-        try:
-            os.chmod(log_file, 0o600)
-        except Exception:
-            pass  # Windows可能不支持，忽略
+            # 设置文件权限（仅所有者可读写）
+            try:
+                os.chmod(canonical_path, 0o600)
+            except Exception:
+                pass  # Windows可能不支持，忽略
 
     def log_sensitive_message(
         self,
