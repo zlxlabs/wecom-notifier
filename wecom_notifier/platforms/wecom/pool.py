@@ -97,6 +97,9 @@ class WeComWebhookPool(WebhookPoolBase):
         try:
             webhook = self._select_best_webhook()
             webhook.rate_limiter.acquire()
+            # 配额等待可能跨过停机超时。send_mention_all 还会在 _send_request 入口再查一次。
+            if self._should_abort_current_message():
+                return False
 
             # 使用原生 sender 的 send_mention_all 方法
             success, error = self._native_sender.send_mention_all(webhook.url)

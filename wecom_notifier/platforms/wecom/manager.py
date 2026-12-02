@@ -58,8 +58,8 @@ class WebhookManager:
         # 消息队列
         self.message_queue = queue.Queue()
 
-        # 结果字典，用于存储SendResult
-        self.results = {}
+        self._pending_results = set()
+        self._lock = threading.Lock()
 
         # 停止标志（必须在启动线程前初始化）
         self._stop_flag = threading.Event()
@@ -83,8 +83,12 @@ class WebhookManager:
             SendResult: 发送结果对象
         """
         result = SendResult(message.id)
-        self.results[message.id] = result
-        self.message_queue.put(message)
+        with self._lock:
+            if self._stop_flag.is_set():
+                result.mark_failed("Notifier has been stopped")
+                return result
+            self._pending_results.add(result)
+            self.message_queue.put((message, result))
 
         self.logger.debug(f"Message {message.id} enqueued (type={message.msg_type})")
         return result
@@ -95,46 +99,48 @@ class WebhookManager:
             f"Worker thread started (webhook_id={webhook_identity(self.webhook_url)})"
         )
 
-        while not self._stop_flag.is_set():
+        while True:
+            item = self.message_queue.get()
             try:
-                # 从队列获取消息（超时1秒，以便检查停止标志）
-                message = self.message_queue.get(timeout=1)
-            except queue.Empty:
-                continue
-
-            try:
-                # 处理消息
-                self._process_message(message)
-            except Exception as e:
-                self.logger.error(
-                    f"Error processing message {message.id} ({type(e).__name__})"
-                )
-                result = self.results.get(message.id)
-                if result:
-                    result.mark_failed(f"Internal error ({type(e).__name__})")
+                if item is None:
+                    return
+                message, result = item
+                if result.wait(0):
+                    continue
+                try:
+                    error = self._process_message(message, result)
+                except Exception as e:
+                    self.logger.error(
+                        f"Error processing message {message.id} ({type(e).__name__})"
+                    )
+                    error = f"Internal error ({type(e).__name__})"
+                with self._lock:
+                    if result in self._pending_results:
+                        self._pending_results.remove(result)
+                        if error is None:
+                            result.mark_success()
+                        else:
+                            result.mark_failed(error)
             finally:
                 self.message_queue.task_done()
 
-    def _process_message(self, message: Message):
-        """
-        处理单条消息
+    def _process_message(self, message: Message, result: SendResult) -> Optional[str]:
+        """发送单条消息；返回错误原因，成功时返回 None。"""
+        native_sender = self.sender
+        abort_scope = getattr(type(native_sender), "abort_scope", None)
+        if abort_scope is None:
+            return self._process_message_body(message, result)
+        with abort_scope(native_sender, lambda: result.wait(0)):
+            return self._process_message_body(message, result)
 
-        Args:
-            message: 消息对象
-        """
-        result = self.results.get(message.id)
-        if not result:
-            self.logger.error(f"Result not found for message {message.id}")
-            return
-
+    def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} (type={message.msg_type})")
 
         # 分段：本地不可能计划在首次 HTTP 前失败，并反映到 SendResult。
         try:
             segments = self._get_segments(message)
         except MessageSegmentOversizeError as error:
-            result.mark_failed(str(error))
-            return
+            return str(error)
         total_segments = len(segments)
 
         self.logger.debug(f"Message {message.id} split into {total_segments} segments")
@@ -163,10 +169,11 @@ class WebhookManager:
 
                     # 发送提示消息
                     self.rate_limiter.acquire()
+                    if result.wait(0):
+                        return None
                     self.sender.send_text(self.webhook_url, alert_msg)
 
-                    result.mark_failed("Content blocked by moderator")
-                    return
+                    return "Content blocked by moderator"
 
                 # 使用审核后的内容
                 moderated_segment = SegmentInfo(
@@ -181,14 +188,17 @@ class WebhookManager:
             try:
                 segments = self._resegment_moderated(message, moderated_segments)
             except MessageSegmentOversizeError as error:
-                result.mark_failed(str(error))
-                return
+                return str(error)
             total_segments = len(segments)
 
         # 发送每个分段
         for i, segment in enumerate(segments):
+            if result.wait(0):
+                return None
             # 频率控制
             self.rate_limiter.acquire()
+            if result.wait(0):
+                return None
 
             # 发送
             success, error = self._send_segment(message, segment.content, i)
@@ -200,22 +210,25 @@ class WebhookManager:
                     f"Segment {i + 1}/{total_segments} failed for message "
                     f"{message.id}: {safe_error}"
                 )
-                result.mark_failed(
-                    f"Segment {i + 1}/{total_segments} failed: {safe_error}"
-                )
-                return
+                return f"Segment {i + 1}/{total_segments} failed: {safe_error}"
 
             self.logger.debug(f"Segment {i + 1}/{total_segments} sent successfully for message {message.id}")
 
             # 分段间延迟（最后一个分段不需要延迟）
             if i < total_segments - 1:
+                if result.wait(0):
+                    return None
                 time.sleep(message.segment_interval / 1000.0)
 
         # 处理@all workaround（针对markdown_v2和image）
+        if result.wait(0):
+            return None
         if message.needs_mention_all_workaround():
             self.logger.debug(f"Sending @all workaround for message {message.id}")
 
             self.rate_limiter.acquire()
+            if result.wait(0):
+                return None
             success, error = self.sender.send_mention_all(self.webhook_url)
 
             if not success:
@@ -223,12 +236,11 @@ class WebhookManager:
                 self.logger.error(
                     f"@all workaround failed for message {message.id}: {safe_error}"
                 )
-                result.mark_failed(f"@all workaround failed: {safe_error}")
-                return
+                return f"@all workaround failed: {safe_error}"
 
         # 所有分段发送成功
         self.logger.info(f"Message {message.id} sent successfully ({total_segments} segments)")
-        result.mark_success()
+        return None
 
     def _get_segments(self, message: Message):
         """
@@ -303,8 +315,16 @@ class WebhookManager:
         self.logger.info(
             f"Stopping WebhookManager (webhook_id={webhook_identity(self.webhook_url)})"
         )
-        self._stop_flag.set()
+        with self._lock:
+            if not self._stop_flag.is_set():
+                self._stop_flag.set()
+                self.message_queue.put(None)  # 哨兵排在所有已接受的消息后面
         self.worker_thread.join(timeout=5)
+        if self.worker_thread.is_alive():
+            with self._lock:
+                for result in self._pending_results:
+                    result.mark_failed("Worker stopped before message completed")
+                self._pending_results.clear()
 
     def __del__(self):
         """析构函数"""

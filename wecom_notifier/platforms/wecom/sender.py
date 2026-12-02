@@ -3,8 +3,10 @@
 """
 import base64
 import hashlib
+import threading
 import time
-from typing import Dict, Any, Tuple, Optional
+from contextlib import contextmanager
+from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
 from wecom_notifier.core.logger import get_logger
@@ -64,6 +66,21 @@ class Sender:
         self.logger = get_logger()
         self.retry_config = retry_config or RetryConfig()
         self.timeout = timeout
+        self._abort_local = threading.local()
+
+    @contextmanager
+    def abort_scope(self, should_abort: Optional[Callable[[], bool]]):
+        """在当前线程绑定停机终态谓词；离开作用域后恢复上一层。"""
+        previous = getattr(self._abort_local, "should_abort", None)
+        self._abort_local.should_abort = should_abort
+        try:
+            yield
+        finally:
+            self._abort_local.should_abort = previous
+
+    def _should_abort(self) -> bool:
+        should_abort = getattr(self._abort_local, "should_abort", None)
+        return bool(should_abort and should_abort())
 
     def send_text(
             self,
@@ -182,12 +199,18 @@ class Sender:
         last_error = None
 
         while True:
+            if self._should_abort():
+                return False, "Aborted after stop timeout"
             try:
                 attempt_desc = f"network_retry={network_retry_count}, rate_limit_retry={rate_limit_retry_count}"
                 self.logger.debug(
                     f"Sending request to webhook_id={webhook_identity(webhook_url)} "
                     f"({attempt_desc})"
                 )
+
+                # 同步日志 sink 可能阻塞跨过停机超时，发包前重查中止标志。
+                if self._should_abort():
+                    return False, "Aborted after stop timeout"
 
                 response = requests.post(
                     webhook_url,
@@ -238,6 +261,8 @@ class Sender:
                             f"(rate_limit_retry {rate_limit_retry_count}/{RATE_LIMIT_MAX_RETRIES})"
                         )
                         time.sleep(RATE_LIMIT_WAIT_TIME)
+                        if self._should_abort():
+                            return False, "Aborted after stop timeout"
                         # 重置网络重试计数（新的一轮尝试）
                         network_retry_count = 0
                         continue
@@ -286,6 +311,8 @@ class Sender:
                         f"(network_retry {network_retry_count}/{self.retry_config.max_retries})"
                     )
                     time.sleep(delay)
+                    if self._should_abort():
+                        return False, "Aborted after stop timeout"
                     continue
                 else:
                     self.logger.error(f"Network retry exhausted ({self.retry_config.max_retries} times)")
