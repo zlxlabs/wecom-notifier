@@ -4,7 +4,7 @@
 """
 import sys
 import time
-from wecom_notifier import WeComNotifier
+from wecom_notifier import InvalidParameterError, WeComNotifier
 
 # 设置UTF-8编码输出（Windows兼容）
 if sys.platform == 'win32':
@@ -294,17 +294,15 @@ def test_8_corner_case_empty_list():
     notifier = WeComNotifier()
 
     try:
-        result = notifier.send_text(
-            webhook_url=[],  # 空列表
+        notifier.send_text(
+            webhook_url=[],
             content="这条消息不应该发送",
             async_send=False
         )
-        print("❌ 应该抛出异常但没有")
-        assert False, "空列表应该抛出异常"
-    except Exception as e:
-        print(f"✅ 正确抛出异常: {type(e).__name__}: {e}")
-
-    time.sleep(1)
+    except InvalidParameterError as error:
+        assert str(error) == "webhook_url list cannot be empty"
+    else:
+        raise AssertionError("空列表应该抛出 InvalidParameterError")
 
 
 def test_9_corner_case_invalid_type():
@@ -314,17 +312,15 @@ def test_9_corner_case_invalid_type():
     notifier = WeComNotifier()
 
     try:
-        result = notifier.send_text(
-            webhook_url=123,  # 错误类型
+        notifier.send_text(
+            webhook_url=123,
             content="这条消息不应该发送",
             async_send=False
         )
-        print("❌ 应该抛出异常但没有")
-        assert False, "无效类型应该抛出异常"
-    except Exception as e:
-        print(f"✅ 正确抛出异常: {type(e).__name__}: {e}")
-
-    time.sleep(1)
+    except InvalidParameterError as error:
+        assert str(error) == "webhook_url must be str or list"
+    else:
+        raise AssertionError("无效类型应该抛出 InvalidParameterError")
 
 
 def test_10_stress_test():
@@ -415,49 +411,16 @@ def run_all_tests():
         ("压力测试", test_10_stress_test),
     ]
 
-    passed = 0
-    failed = 0
-
     for i, (name, test_func) in enumerate(tests, 1):
-        try:
-            print(f"\n正在运行测试 {i}/{len(tests)}: {name}")
-            test_func()
-            passed += 1
-        except AssertionError as e:
-            print(f"\n❌ 测试失败: {e}")
-            failed += 1
-        except Exception as e:
-            print(f"\n❌ 测试异常: {type(e).__name__}: {e}")
-            failed += 1
+        print(f"\n正在运行测试 {i}/{len(tests)}: {name}")
+        test_func()
 
-        # 测试之间稍微等待
         if i < len(tests):
             print(f"\n{'─' * 80}")
             time.sleep(2)
 
-    # 最终报告
-    print("\n" + "=" * 80)
-    print("  测试报告")
-    print("=" * 80)
-    print(f"\n总测试数: {len(tests)}")
-    print(f"✅ 通过: {passed}")
-    print(f"❌ 失败: {failed}")
-    print(f"成功率: {passed/len(tests)*100:.1f}%")
-
-    if failed == 0:
-        print("\n🎉 所有测试通过！Webhook池功能完美运行！")
-    else:
-        print(f"\n⚠️  有 {failed} 个测试失败，请检查日志。")
-
-    print("=" * 80 + "\n")
+    print(f"\n✅ 全部 {len(tests)} 项通过。")
 
 
 if __name__ == "__main__":
-    try:
-        run_all_tests()
-    except KeyboardInterrupt:
-        print("\n\n⚠️  测试被用户中断")
-    except Exception as e:
-        print(f"\n\n❌ 测试过程中发生异常: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
+    run_all_tests()

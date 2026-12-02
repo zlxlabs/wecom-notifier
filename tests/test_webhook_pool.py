@@ -3,9 +3,8 @@
 """
 import pytest
 import time
-from unittest.mock import Mock, patch, MagicMock
-from wecom_notifier import WeComNotifier
-from wecom_notifier.webhook_pool import WebhookPool, AllWebhooksUnavailableError
+from unittest.mock import patch
+from wecom_notifier import InvalidParameterError, WeComNotifier
 from wecom_notifier.webhook_resource import WebhookResource
 from wecom_notifier.rate_limiter import RateLimiter
 
@@ -53,7 +52,7 @@ class TestWebhookPool:
         """测试空webhook列表抛出异常"""
         notifier = WeComNotifier()
 
-        with pytest.raises(Exception):  # InvalidParameterError
+        with pytest.raises(InvalidParameterError, match="webhook_url list cannot be empty"):
             notifier.send_text(
                 webhook_url=[],
                 content="Test message"
@@ -63,7 +62,7 @@ class TestWebhookPool:
         """测试无效webhook_url类型抛出异常"""
         notifier = WeComNotifier()
 
-        with pytest.raises(Exception):  # InvalidParameterError
+        with pytest.raises(InvalidParameterError, match="webhook_url must be str or list"):
             notifier.send_text(
                 webhook_url=123,  # 错误类型
                 content="Test message"
@@ -228,47 +227,55 @@ class TestWebhookPoolIntegration:
         """测试负载均衡（最空闲优先）"""
         mock_send.return_value = (True, None)
 
-        notifier = WeComNotifier()
         webhook_urls = [
             "https://example.com/webhook1",
             "https://example.com/webhook2",
             "https://example.com/webhook3"
         ]
+        messages = [f"Message {i}" for i in range(5)]
 
-        # 发送多条短消息
-        for i in range(5):
-            result = notifier.send_text(
-                webhook_url=webhook_urls,
-                content=f"Message {i}",
-                async_send=False
-            )
-            assert result.is_success()
+        with WeComNotifier() as notifier:
+            # 让第三项独占最高配额；第一项在接下来的两轮都落后。
+            first = notifier._get_or_create_rate_limiter(webhook_urls[0])
+            for _ in range(3):
+                first.acquire()
+            notifier._get_or_create_rate_limiter(webhook_urls[1]).acquire()
 
-        # 验证send_text被调用
-        assert mock_send.called
+            for message in messages:
+                result = notifier.send_text(webhook_urls, message, async_send=False)
+                assert result.is_success()
+
+        sent = [args for args, _ in mock_send.call_args_list]
+        assert [content for _, content in sent] == messages
+        targets = [url for url, _ in sent]
+        assert targets[0] == webhook_urls[2]
+        assert set(targets[1:3]) == set(webhook_urls[1:])
+        assert set(targets[3:5]) == set(webhook_urls[1:])
 
     @patch('wecom_notifier.sender.Sender.send_text')
     def test_pool_segment_distribution(self, mock_send):
         """测试分段在多webhook间分布"""
         mock_send.return_value = (True, None)
 
-        notifier = WeComNotifier()
         webhook_urls = [
             "https://example.com/webhook1",
             "https://example.com/webhook2"
         ]
-
-        # 发送超长消息（会被分段）
-        long_content = "A" * 5000  # 超过4096字节
-
-        result = notifier.send_text(
-            webhook_url=webhook_urls,
-            content=long_content,
-            async_send=False
-        )
+        with WeComNotifier() as notifier:
+            result = notifier.send_text(
+                webhook_url=webhook_urls,
+                content="A" * 5000,  # 2048 字节上限下分成 3 页
+                async_send=False
+            )
 
         assert result.is_success()
-        assert result.segment_count > 1  # 应该被分段
+        assert result.segment_count == 3
+        sent = [args for args, _ in mock_send.call_args_list]
+        assert [content.splitlines()[0] for _, content in sent] == [
+            "(Page 1/3)", "(Page 2/3)", "(Page 3/3)"
+        ]
+        assert {url for url, _ in sent[:2]} == set(webhook_urls)
+        assert sent[2][0] in webhook_urls
 
     @patch('wecom_notifier.sender.Sender.send_markdown')
     def test_pool_markdown_support(self, mock_send):
