@@ -1,6 +1,8 @@
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import groupby
 from types import SimpleNamespace
 
@@ -146,6 +148,61 @@ def test_stop_timeout_fails_inflight_and_queued_results(route, transport):
     assert not thread.is_alive()
     assert inflight.error == queued.error == STOP_TIMEOUT
     assert sent == ["inflight"]
+
+
+@pytest.mark.parametrize("mode", [
+    "single", "pool", "pool-retry", "single-mention", "pool-mention", "pool-hook",
+])
+def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
+    entered, release = threading.Event(), threading.Event()
+    sent = []
+    mention = mode.endswith(("-mention", "-hook"))
+    prefix = "(Page 1/2)\n"
+    expected = [{"msgtype": "text", "text": {"content": prefix + "x" * (2048 - len(prefix))}}]
+    if mention:
+        expected = [{"msgtype": "markdown_v2", "markdown_v2": {"content": "hello"}}]
+    if mode == "pool-hook":
+        expected.append({"msgtype": "text", "text": {"content": "", "mentioned_list": ["@all"]}})
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(sent) == len(expected):
+                entered.set()
+                assert release.wait(15)
+            self.send_response(500 if mode == "pool-retry" and len(sent) == 1 else 200)
+            self.end_headers()
+            self.wfile.write(b'{"errcode": 0}')
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server, notifier_module.WeComNotifier(max_retries=0) as notifier:
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/webhook"
+            single = mode.startswith("single")
+            urls = [url, url + "/backup"] if mode == "pool-retry" else [url]
+            target = url if single else urls
+            result = (notifier.send_markdown(target, "hello", mention_all=True) if mention
+                      else notifier.send_text(target, "x" * 2400))
+            registry = notifier.webhook_managers if single else notifier.webhook_pools
+            worker = next(iter(registry.values()))
+            thread = worker.worker_thread if single else worker.scheduler_thread
+            assert entered.wait(2) and not result.wait(0)
+            notifier.stop_all()
+            assert thread.is_alive()
+            assert result.wait(0) and result.error == STOP_TIMEOUT and not result.is_success()
+            fields = (len(result.used_webhooks), result.segment_count)
+            assert fields == (0, 0)
+            release.set()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+            assert result.error == STOP_TIMEOUT and not result.is_success()
+            assert (len(result.used_webhooks), result.segment_count) == fields
+            assert sent == expected
+        finally:
+            release.set()
+            server.shutdown()
+            server_thread.join()
 
 
 def test_send_and_direct_enqueue_after_stop_fail_immediately(route, transport):

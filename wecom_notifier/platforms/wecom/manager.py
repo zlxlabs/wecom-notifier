@@ -108,7 +108,7 @@ class WebhookManager:
                 if result.wait(0):
                     continue
                 try:
-                    error = self._process_message(message)
+                    error = self._process_message(message, result)
                 except Exception as e:
                     self.logger.error(
                         f"Error processing message {message.id} ({type(e).__name__})"
@@ -124,7 +124,7 @@ class WebhookManager:
             finally:
                 self.message_queue.task_done()
 
-    def _process_message(self, message: Message) -> Optional[str]:
+    def _process_message(self, message: Message, result: SendResult) -> Optional[str]:
         """发送单条消息；返回错误原因，成功时返回 None。"""
 
         self.logger.info(f"Processing message {message.id} (type={message.msg_type})")
@@ -162,6 +162,8 @@ class WebhookManager:
 
                     # 发送提示消息
                     self.rate_limiter.acquire()
+                    if result.wait(0):
+                        return None
                     self.sender.send_text(self.webhook_url, alert_msg)
 
                     return "Content blocked by moderator"
@@ -184,8 +186,12 @@ class WebhookManager:
 
         # 发送每个分段
         for i, segment in enumerate(segments):
+            if result.wait(0):
+                return None
             # 频率控制
             self.rate_limiter.acquire()
+            if result.wait(0):
+                return None
 
             # 发送
             success, error = self._send_segment(message, segment.content, i)
@@ -203,13 +209,19 @@ class WebhookManager:
 
             # 分段间延迟（最后一个分段不需要延迟）
             if i < total_segments - 1:
+                if result.wait(0):
+                    return None
                 time.sleep(message.segment_interval / 1000.0)
 
         # 处理@all workaround（针对markdown_v2和image）
+        if result.wait(0):
+            return None
         if message.needs_mention_all_workaround():
             self.logger.debug(f"Sending @all workaround for message {message.id}")
 
             self.rate_limiter.acquire()
+            if result.wait(0):
+                return None
             success, error = self.sender.send_mention_all(self.webhook_url)
 
             if not success:

@@ -138,18 +138,15 @@ class WebhookPoolBase(ABC):
                     )
                     error = f"Internal error ({type(e).__name__})"
                 with self._lock:
-                    if result in self._pending_results:
+                    if error is not None and result in self._pending_results:
                         self._pending_results.remove(result)
-                        if error is None:
-                            result.mark_success()
-                        else:
-                            result.mark_failed(error)
+                        result.mark_failed(error)
             finally:
                 self.message_queue.task_done()
 
     def _process_message(self, message: Message, result: SendResult) -> Optional[str]:
         """
-        处理单条消息（通用流程）
+        处理单条消息（通用流程）；提交成功结果，或返回失败原因。
 
         流程:
         1. 分段（可由子类跳过）
@@ -174,7 +171,7 @@ class WebhookPoolBase(ABC):
             not self.should_skip_moderation(message.msg_type)):
 
             try:
-                moderated_result = self._moderate_segments(message, segments)
+                moderated_result = self._moderate_segments(message, segments, result)
             except MessageSegmentOversizeError as error:
                 return str(error)
             if moderated_result is None:
@@ -187,6 +184,8 @@ class WebhookPoolBase(ABC):
 
         # 3. 发送每个分段
         for i, segment in enumerate(segments):
+            if result.wait(0):
+                return None
             # 选择最佳 webhook
             try:
                 webhook = self._select_best_webhook()
@@ -203,6 +202,8 @@ class WebhookPoolBase(ABC):
             )
 
             # 发送
+            if result.wait(0):
+                return None
             success, error = self.sender.send(webhook.url, msg_type, content, metadata)
 
             if success:
@@ -222,8 +223,10 @@ class WebhookPoolBase(ABC):
                 )
 
                 # 重试：尝试其他 webhook
+                if result.wait(0):
+                    return None
                 retry_success = self._retry_segment(
-                    message, segment, i, msg_type, content, metadata, used_webhooks
+                    result, i, msg_type, content, metadata, used_webhooks
                 )
 
                 if not retry_success:
@@ -235,9 +238,13 @@ class WebhookPoolBase(ABC):
 
             # 分段间延迟
             if i < total_segments - 1:
+                if result.wait(0):
+                    return None
                 time.sleep(message.segment_interval / 1000.0)
 
         # 4. 平台特定后处理
+        if result.wait(0):
+            return None
         post_success = self._post_send_hook(message, used_webhooks)
         if not post_success:
             return "Post-send hook failed"
@@ -248,8 +255,12 @@ class WebhookPoolBase(ABC):
             f"{len(used_webhooks)} webhooks)"
         )
 
-        result.used_webhooks = list(used_webhooks)
-        result.segment_count = total_segments
+        with self._lock:
+            if result in self._pending_results:
+                self._pending_results.remove(result)
+                result.used_webhooks = list(used_webhooks)
+                result.segment_count = total_segments
+                result.mark_success()
         return None
 
     def _get_segments(self, message: Message) -> List[SegmentInfo]:
@@ -273,7 +284,8 @@ class WebhookPoolBase(ABC):
     def _moderate_segments(
         self,
         message: Message,
-        segments: List[SegmentInfo]
+        segments: List[SegmentInfo],
+        result: SendResult
     ) -> Optional[List[SegmentInfo]]:
         """
         审核分段内容
@@ -300,7 +312,7 @@ class WebhookPoolBase(ABC):
                     review_content,
                     is_first=segment.is_first,
                     is_last=segment.is_last,
-                ))
+                ), result)
                 return None
 
             moderated_segments.append(SegmentInfo(
@@ -317,7 +329,7 @@ class WebhookPoolBase(ABC):
             self._segment_budget(message.msg_type),
         )
 
-    def _send_block_alert(self, message: Message, segment: SegmentInfo):
+    def _send_block_alert(self, message: Message, segment: SegmentInfo, result: SendResult):
         """发送审核拒绝提示"""
         alert_msg = self.content_moderator.create_block_alert(
             segment.content, message.id
@@ -333,6 +345,8 @@ class WebhookPoolBase(ABC):
                 content=alert_msg,
                 message_metadata={}
             )
+            if result.wait(0):
+                return
             self.sender.send(webhook.url, msg_type, content, metadata)
         except Exception as e:
             self.logger.error(
@@ -378,8 +392,7 @@ class WebhookPoolBase(ABC):
 
     def _retry_segment(
         self,
-        message: Message,
-        segment: SegmentInfo,
+        result: SendResult,
         segment_index: int,
         msg_type: str,
         content: Any,
@@ -400,7 +413,11 @@ class WebhookPoolBase(ABC):
         available.sort(key=lambda w: w.get_priority_score(), reverse=True)
 
         for webhook in available:
+            if result.wait(0):
+                return False
             webhook.rate_limiter.acquire()
+            if result.wait(0):
+                return False
             success, error = self.sender.send(webhook.url, msg_type, content, metadata)
 
             if success:
