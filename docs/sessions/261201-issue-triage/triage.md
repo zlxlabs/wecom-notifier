@@ -68,11 +68,11 @@
 - **已合入、关单与用户裁决（2026-12-02）**：
   - **PR #22（`wcn-k3`，修复 `#14` 与 `#16 D5/G5`）**：合入 `cd71118aeff321ac93816a7565418761881ed4b8`，`#14` 已关闭。
   - **PR #23（`wcn-k5/k5b/k5c`，修复 `#16 D1/D2/G1/G2`）**：合入 `6b8672b5f3ac6a0e104d68ab012331d20a11ceb1`（`SensitiveMessageLogger` 按 `os.path.realpath` 规范化路径共享 `RotatingFileHandler`、异路径隔离、复用参数对齐；`SensitiveWordLoader` 按来源 URL 集合 SHA-256 派生缓存文件名）。
+  - **PR #24（`wcn-k4/k4b/k4c/k4d`，修复 P1 `#15` CE-1/2/3/5）**：合入 `b4396242d0eed7f20d09f0010710c6087ca3751d`（`gate` run `46808389316` 绿；原生 `codex` 终审 `wcn-r24e` 判 `#24 可合并`，211 passed）。覆盖并发首发互斥、停机排空与 5s 超时失败终态冻结、停机后即时拒收、分段/重试/配额等待/同步 DEBUG sink 阻塞跨停机超时后均不再发出新 POST。
   - **#10-B（已裁决）**：用户裁决改为「有界等待（限定时长内轮询确认包可见，超时报错）」，已记入 `#10` 评论待后续卡实施（需动 `.github/workflows/publish.yml`）。
   - **P2/P3 改进项汇总**：已建 `zlxlabs/wecom-notifier#21`（`enhancement`）。
-- **在途草稿 PR 与剩余排期**：
-  - **PR #24（`wcn-k4/k4b`，P1 `#15` CE-1/2/3/5，head `a3da35bb82577299d00af683ae0559d98af118ba`，draft）**：并发建表互斥、停机排空、停机后即时失败、分段前超时中止与池字段加锁已通过验收（16/16 窄测 + 206/206 全量通过）；`wcn-r24b` 指出两处剩余停机超时边界需补齐后合并：① `wecom_notifier/platforms/wecom/sender.py:184-197,279-289` 重试循环内缺终态检查；② `wecom_notifier/platforms/wecom/pool.py:85-102` `@all` 钩子配额等待后、发包前缺终态检查。下一步写 `wcn-k4c` 补这两处（需将 `sender.py`、`pool.py` 纳入 Scope-Globs 与 `.gitattributes`）→ 原生 `codex` 复审 → ready → 合并。
-  - 剩余已排期：`#15` 第 4 条 P2（CE-4 外部网络/DNS 挂起）、`#16 D3/G3` 与 `S1-S4`、`#10-B`（按已裁决有界等待实施）。
+- **剩余排期（非本批 P1）**：
+  - `#15` 第 4 条 P2（CE-4 外部网络/DNS 挂起）、`#16 D3/G3` 与 `S1-S4`、`#10-B`（按已裁决有界等待实施）、`wcn-r24e` 记入的 P2（`__getattr__` 透明代理替换内部 `notifier.sender` 时不经类型探测 `abort_scope`）。
 
 ## 6. 打回明细
 
@@ -82,7 +82,8 @@
 | wcn-k5 | #23 | 1 | 原生 codex 终审（`wcn-r23`） | P1 轮转丢数据 + P2 | 两审核器共用日志路径时各自 `RotatingFileHandler` 轮转删备份丢记录；私有 Logger 未注册跳过 `logging.disable()` | 新续修卡 `wcn-k5b`（codex-pi-sol） |
 | wcn-k5b | #23 | 2 | 原生 codex 终审（`wcn-r23b`） | P1 软链接 + P2 | `os.path.abspath` 未解析目录软链接仍派生双 handler；复用时 `get_log_file_info()` 未对齐生效轮转参数 | 新续修卡 `wcn-k5c`（codex-pi-sol） |
 | wcn-k4 | #24 | 1 | 原生 codex 终审（`wcn-r24`） | P1 超时后出站与字段改写 | 停机 5s 超时报告失败后仍发第 2 段 POST，且池 `used_webhooks`/`segment_count` 绕开终态锁被迟到响应改写 | 新续修卡 `wcn-k4b`（codex-pi-sol） |
-| wcn-k4b | #24 | 2 | 原生 codex 终审（`wcn-r24b`） | P1 超时后重试与 `@all` | `sender.py` 内部重试循环与 `pool.py` `@all` 配额等待后未查终态，停机超时后仍可发出新 POST | 待下一轮 `wcn-k4c` 补齐两处后复审合并 |
+| wcn-k4b | #24 | 2 | 原生 codex 终审（`wcn-r24b`） | P1 超时后重试与 `@all` | `sender.py` 内部重试循环与 `pool.py` `@all` 配额等待后未查终态，停机超时后仍可发出新 POST | 新续修卡 `wcn-k4c`（grok-pi） |
+| wcn-k4c | #24 | 3 | 原生 codex 终审（`wcn-r24c`） | P1 同步日志阻塞窗口 + P2 | `Sender._send_request` 中止检查早于同步 `logger.debug`，同步 DEBUG sink 阻塞跨停机超时后仍发新 POST；`Mock()` 实例探测 `abort_scope` 报 `TypeError` | 新续修卡 `wcn-k4d`（glm-pi）→ `wcn-r24e` 通过合入 `b4396242` |
 
 ## 7. 流程摩擦记录
 
