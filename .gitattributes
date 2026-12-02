@@ -5,3 +5,5 @@ wecom_notifier/core/moderation/word_loader.py whitespace=cr-at-eol
 wecom_notifier/platforms/wecom/notifier.py whitespace=cr-at-eol
 wecom_notifier/platforms/wecom/manager.py whitespace=cr-at-eol
 wecom_notifier/core/pool_base.py whitespace=cr-at-eol
+wecom_notifier/platforms/wecom/sender.py whitespace=cr-at-eol
+wecom_notifier/platforms/wecom/pool.py whitespace=cr-at-eol

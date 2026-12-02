@@ -154,6 +154,14 @@ class WebhookPoolBase(ABC):
         3. 发送每个分段
         4. 平台特定后处理
         """
+        native_sender = getattr(self, "_native_sender", self.sender)
+        abort_scope = getattr(native_sender, "abort_scope", None)
+        if abort_scope is None:
+            return self._process_message_body(message, result)
+        with abort_scope(lambda: result.wait(0)):
+            return self._process_message_body(message, result)
+
+    def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} in pool (type={message.msg_type})")
 
         # 1. 分段：本地不可行计划在任何发送前显式失败。

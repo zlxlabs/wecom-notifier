@@ -1,8 +1,11 @@
 import json
+import linecache
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from itertools import groupby
 from types import SimpleNamespace
 
@@ -228,3 +231,125 @@ def test_send_and_direct_enqueue_after_stop_fail_immediately(route, transport):
         assert result.error == STOPPED
     assert list(registry.values()) == [worker]
     assert sent == ["before"]
+
+
+def _post_hook_quota_sleep(thread):
+    """工作线程正卡在 @all 钩子里的 time.sleep（选择 webhook 或 acquire）。"""
+    frame = sys._current_frames().get(thread.ident)
+    if frame is None:
+        return False, []
+    top = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+    names = []
+    while frame is not None:
+        names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return "_post_send_hook" in names and "time.sleep" in top, names
+
+
+def _serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+@pytest.mark.parametrize("mode", ["single", "pool"])
+def test_stop_timeout_aborts_sender_retry_before_second_post(mode):
+    """读超时发生在停机失败发布之后时，不得自动发出下一次重试 POST。"""
+    recorded = []
+    first = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            recorded.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            first.set()
+            time.sleep(30)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server, server_thread = _serve(Handler)
+    url = f"http://127.0.0.1:{server.server_port}/webhook"
+    try:
+        # 读超时必须长于 stop_all 的 5 秒，失败终态才会先于重试发布。
+        with notifier_module.WeComNotifier(max_retries=1, retry_delay=0.2) as notifier:
+            notifier.sender.timeout = 12
+            target = url if mode == "single" else [url]
+            result = notifier.send_text(target, "retry-once")
+            assert first.wait(2) and len(recorded) == 1 and not result.wait(0)
+            registry = notifier.webhook_managers if mode == "single" else notifier.webhook_pools
+            worker = next(iter(registry.values()))
+            thread = worker.worker_thread if mode == "single" else worker.scheduler_thread
+            started = time.monotonic()
+            notifier.stop_all()
+            assert 4.5 <= time.monotonic() - started < 7.5
+            assert thread.is_alive()
+            assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
+            assert (result.used_webhooks, result.segment_count) == ([], 0)
+            thread.join(timeout=12)
+            assert not thread.is_alive()
+            assert recorded == [{"msgtype": "text", "text": {"content": "retry-once"}}]
+            assert result.error == STOP_TIMEOUT and result.is_success() is False
+            assert (result.used_webhooks, result.segment_count) == ([], 0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_pool_mention_all_aborts_after_quota_wait():
+    """正文已发出、@all 仍在真实配额等待时停机，窗口过后也不补发 @all。"""
+    recorded = []
+    body = threading.Event()
+    markdown = {"msgtype": "markdown_v2", "markdown_v2": {"content": "hello"}}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            recorded.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body.set()
+            payload = b'{"errcode":0}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server, server_thread = _serve(Handler)
+    url = f"http://127.0.0.1:{server.server_port}/webhook"
+    try:
+        with notifier_module.WeComNotifier(max_retries=0) as notifier:
+            limiter = notifier._get_or_create_rate_limiter(url)
+            limiter.time_window = 8  # 真实滑动窗口，只把 60 秒收成短于停机后续观察的长度。
+            for _ in range(limiter.max_count - 1):
+                limiter.acquire()
+            result = notifier.send_markdown([url], "hello", mention_all=True)
+            assert body.wait(2)
+            assert recorded == [markdown]
+            assert limiter.get_available_count() == 0
+            worker = next(iter(notifier.webhook_pools.values()))
+            thread = worker.scheduler_thread
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                waiting, names = _post_hook_quota_sleep(thread)
+                if waiting:
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError(f"@all did not enter quota wait: {names}")
+            assert recorded == [markdown]
+            started = time.monotonic()
+            notifier.stop_all()
+            assert 4.5 <= time.monotonic() - started < 7.5
+            assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
+            assert result.used_webhooks == [] and result.segment_count == 0
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert recorded == [markdown]
+            assert result.error == STOP_TIMEOUT and result.is_success() is False
+            assert result.used_webhooks == [] and result.segment_count == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)

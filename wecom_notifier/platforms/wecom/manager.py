@@ -126,7 +126,14 @@ class WebhookManager:
 
     def _process_message(self, message: Message, result: SendResult) -> Optional[str]:
         """发送单条消息；返回错误原因，成功时返回 None。"""
+        native_sender = self.sender
+        abort_scope = getattr(native_sender, "abort_scope", None)
+        if abort_scope is None:
+            return self._process_message_body(message, result)
+        with abort_scope(lambda: result.wait(0)):
+            return self._process_message_body(message, result)
 
+    def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} (type={message.msg_type})")
 
         # 分段：本地不可能计划在首次 HTTP 前失败，并反映到 SendResult。
