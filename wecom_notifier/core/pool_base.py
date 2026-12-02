@@ -243,16 +243,17 @@ class WebhookPoolBase(ABC):
                 # 重试：尝试其他 webhook
                 if result.wait(0):
                     return None
-                retry_success = self._retry_segment(
-                    result, i, msg_type, content, metadata, used_webhooks
+                retry_webhook_url = self._retry_segment(
+                    result, i, msg_type, content, metadata, {webhook.url}
                 )
 
-                if not retry_success:
+                if retry_webhook_url is None:
                     self.logger.error(
                         f"Segment {i + 1}/{total_segments} failed on all webhooks "
                         f"for message {message.id}"
                     )
                     return f"Segment {i + 1}/{total_segments} failed on all webhooks: {safe_error}"
+                used_webhooks.add(retry_webhook_url)
 
             # 分段间延迟
             if i < total_segments - 1:
@@ -416,44 +417,44 @@ class WebhookPoolBase(ABC):
         content: Any,
         metadata: dict,
         exclude_webhooks: Set[str]
-    ) -> bool:
-        """
-        重试发送分段（尝试其他可用的 webhook）
-        """
+    ) -> Optional[str]:
+        """尝试其他可用的 webhook，返回成功发送的 URL，失败时返回 None。"""
         available = [
             w for w in self.resources
             if w.is_available() and w.url not in exclude_webhooks
         ]
 
         if not available:
-            return False
+            return None
 
         available.sort(key=lambda w: w.get_priority_score(), reverse=True)
 
         for webhook in available:
             if result.wait(0):
-                return False
+                return None
+            if webhook.url in exclude_webhooks:
+                continue
             webhook.rate_limiter.acquire()
             if result.wait(0):
-                return False
+                return None
             success, error = self.sender.send(webhook.url, msg_type, content, metadata)
 
             if success:
                 webhook.mark_success()
-                exclude_webhooks.add(webhook.url)
                 self.logger.info(
                     f"Segment {segment_index} retry succeeded via "
                     f"webhook_id={webhook_identity(webhook.url)}"
                 )
-                return True
+                return webhook.url
             else:
+                exclude_webhooks.add(webhook.url)
                 webhook.mark_failure()
                 self.logger.warning(
                     f"Segment {segment_index} retry failed via "
                     f"webhook_id={webhook_identity(webhook.url)}"
                 )
 
-        return False
+        return None
 
     def _select_best_webhook(self) -> "WebhookResource":
         """
