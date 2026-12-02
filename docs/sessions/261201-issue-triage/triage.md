@@ -65,14 +65,28 @@
 
 ## 5. 待用户决定
 
-- #10-B：发布 workflow 上传后的版本 JSON 校验——删除（以上传成功为准）或改为有界等待（属重试，需显式授权）。动 `.github/workflows/publish.yml`。
+- **已合入、关单与用户裁决（2026-12-02）**：
+  - **PR #22（`wcn-k3`，修复 `#14` 与 `#16 D5/G5`）**：合入 `cd71118aeff321ac93816a7565418761881ed4b8`，`#14` 已关闭。
+  - **PR #23（`wcn-k5/k5b/k5c`，修复 `#16 D1/D2/G1/G2`）**：合入 `6b8672b5f3ac6a0e104d68ab012331d20a11ceb1`（`SensitiveMessageLogger` 按 `os.path.realpath` 规范化路径共享 `RotatingFileHandler`、异路径隔离、复用参数对齐；`SensitiveWordLoader` 按来源 URL 集合 SHA-256 派生缓存文件名）。
+  - **#10-B（已裁决）**：用户裁决改为「有界等待（限定时长内轮询确认包可见，超时报错）」，已记入 `#10` 评论待后续卡实施（需动 `.github/workflows/publish.yml`）。
+  - **P2/P3 改进项汇总**：已建 `zlxlabs/wecom-notifier#21`（`enhancement`）。
+- **在途草稿 PR 与剩余排期**：
+  - **PR #24（`wcn-k4/k4b`，P1 `#15` CE-1/2/3/5，head `a3da35bb82577299d00af683ae0559d98af118ba`，draft）**：并发建表互斥、停机排空、停机后即时失败、分段前超时中止与池字段加锁已通过验收（16/16 窄测 + 206/206 全量通过）；`wcn-r24b` 指出两处剩余停机超时边界需补齐后合并：① `wecom_notifier/platforms/wecom/sender.py:184-197,279-289` 重试循环内缺终态检查；② `wecom_notifier/platforms/wecom/pool.py:85-102` `@all` 钩子配额等待后、发包前缺终态检查。下一步写 `wcn-k4c` 补这两处（需将 `sender.py`、`pool.py` 纳入 Scope-Globs 与 `.gitattributes`）→ 原生 `codex` 复审 → ready → 合并。
+  - 剩余已排期：`#15` 第 4 条 P2（CE-4 外部网络/DNS 挂起）、`#16 D3/G3` 与 `S1-S4`、`#10-B`（按已裁决有界等待实施）。
 
 ## 6. 打回明细
 
 | 卡号 | PR | 轮次 | 打回来源 | 问题类型 | 一句话原因 | 返修方式 |
 |---|---|---|---|---|---|---|
 | wcn-k1 | #18 | 1 | Codex 终审 | 机械：测试 | 9 个 2xx 兼容参数在 base 上本应通过，未按格式声明红验不适用，验收预检判红；另 P3 CHANGELOG 措辞过宽 | resume（codex-pi-sol） |
+| wcn-k5 | #23 | 1 | 原生 codex 终审（`wcn-r23`） | P1 轮转丢数据 + P2 | 两审核器共用日志路径时各自 `RotatingFileHandler` 轮转删备份丢记录；私有 Logger 未注册跳过 `logging.disable()` | 新续修卡 `wcn-k5b`（codex-pi-sol） |
+| wcn-k5b | #23 | 2 | 原生 codex 终审（`wcn-r23b`） | P1 软链接 + P2 | `os.path.abspath` 未解析目录软链接仍派生双 handler；复用时 `get_log_file_info()` 未对齐生效轮转参数 | 新续修卡 `wcn-k5c`（codex-pi-sol） |
+| wcn-k4 | #24 | 1 | 原生 codex 终审（`wcn-r24`） | P1 超时后出站与字段改写 | 停机 5s 超时报告失败后仍发第 2 段 POST，且池 `used_webhooks`/`segment_count` 绕开终态锁被迟到响应改写 | 新续修卡 `wcn-k4b`（codex-pi-sol） |
+| wcn-k4b | #24 | 2 | 原生 codex 终审（`wcn-r24b`） | P1 超时后重试与 `@all` | `sender.py` 内部重试循环与 `pool.py` `@all` 配额等待后未查终态，停机超时后仍可发出新 POST | 待下一轮 `wcn-k4c` 补齐两处后复审合并 |
 
 ## 7. 流程摩擦记录
 
-（收尾时补）
+- 本仓多个核心源码文件为 CRLF（`filter.py`/`strategies.py`/`sensitive_logger.py`/`word_loader.py`/`notifier.py`/`manager.py`/`pool_base.py`），需在 `.gitattributes` 为改到的文件追加 `whitespace=cr-at-eol` 保持原换行风格过 `git diff --check`。
+- 审只读审查卡若复用实现卡的 `Mechanism-Id` 会触发 `MECHANISM-STREAK-BLOCKED` 计数，已改为只读审查卡统一使用 `<id>-review` 后缀。
+- PR #23 合并收尾时 `agent-config` 远端 `ledger/20261202-49cd2e58` 发生并发推进导致 `autorecord` 告警（合并本身成功 `6b8672b5`），留 `merge_ledger_reconcile` 补账。
+- 跨仓返修摩擦已提上游 lesson `zlxlabs/agent-config#8765`。
