@@ -1,9 +1,12 @@
+import json
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 from wecom_notifier.core.models import SegmentInfo
 from wecom_notifier.platforms.wecom.models import Message
+from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 from wecom_notifier.platforms.wecom.pool import WeComWebhookPool
 
 
@@ -57,3 +60,42 @@ def test_retry_excludes_only_current_segment_failure(retry_to):
         assert result.is_success()
         assert result.segment_count == 2
         assert set(result.used_webhooks) == {a.url, retry_webhook.url}
+
+
+@pytest.mark.parametrize("duplicate_a", [False, True], ids=["reuse-a", "skip-failed-duplicate-a"])
+def test_public_pool_retry_posts_each_page_to_a_url_at_most_once(monkeypatch, duplicate_a):
+    a = "https://example.invalid/cgi-bin/webhook/send?key=a"
+    b = "https://example.invalid/cgi-bin/webhook/send?key=b"
+    urls = [a, a, b] if duplicate_a else [a, b]
+    page_two_failures = {a, b} if duplicate_a else {b}
+    first = "首" * 400 + "\n"
+    second = "尾" * 400
+    prepared = []
+
+    def send(_session, request, **_kwargs):
+        prepared.append(request)
+        errcode = 93000 if len(prepared) > 1 and request.url in page_two_failures else 0
+        return Mock(status_code=200, json=Mock(return_value={"errcode": errcode}))
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    # A wins the initial quota tie; both A resources share the quota spent on page 1.
+    with WeComNotifier(max_retries=0) as notifier:
+        result = notifier.send_text(urls, first + second)
+        assert result.wait(5)
+
+    assert all(isinstance(request, requests.PreparedRequest) for request in prepared)
+    assert [(request.method, request.url) for request in prepared] == [
+        ("POST", a), ("POST", b), ("POST", a),
+    ]
+    assert all(isinstance(request.body, bytes) for request in prepared)
+    first_request, failed_request, retried_request = prepared
+    assert json.loads(first_request.body) == {"msgtype": "text", "text": {"content": f"(Page 1/2)\n{first}"}}
+    assert json.loads(failed_request.body) == {"msgtype": "text", "text": {"content": f"(Page 2/2)\n{second}"}}
+    assert retried_request.body == failed_request.body
+    if duplicate_a:
+        assert result.success is False
+        assert result.error == "Segment 2/2 failed on all webhooks: Invalid webhook (code 93000)"
+    else:
+        assert result.is_success()
+        assert result.segment_count == 2
+        assert set(result.used_webhooks) == {a}

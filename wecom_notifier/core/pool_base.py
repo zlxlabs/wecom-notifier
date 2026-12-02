@@ -432,6 +432,8 @@ class WebhookPoolBase(ABC):
         for webhook in available:
             if result.wait(0):
                 return None
+            if webhook.url in exclude_webhooks:
+                continue
             webhook.rate_limiter.acquire()
             if result.wait(0):
                 return None
@@ -445,6 +447,7 @@ class WebhookPoolBase(ABC):
                 )
                 return webhook.url
             else:
+                exclude_webhooks.add(webhook.url)
                 webhook.mark_failure()
                 self.logger.warning(
                     f"Segment {segment_index} retry failed via "
