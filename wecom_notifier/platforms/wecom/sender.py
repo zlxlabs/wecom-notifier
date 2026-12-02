@@ -208,6 +208,10 @@ class Sender:
                     f"({attempt_desc})"
                 )
 
+                # 同步日志 sink 可能阻塞跨过停机超时，发包前重查中止标志。
+                if self._should_abort():
+                    return False, "Aborted after stop timeout"
+
                 response = requests.post(
                     webhook_url,
                     json=data,

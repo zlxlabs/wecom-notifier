@@ -83,6 +83,7 @@ class WebhookPoolBase(ABC):
         self.message_queue: queue.Queue = queue.Queue()
 
         self._pending_results = set()
+        self._active_result: Optional[SendResult] = None
         self._lock = threading.Lock()
 
         # 停止标志
@@ -154,12 +155,21 @@ class WebhookPoolBase(ABC):
         3. 发送每个分段
         4. 平台特定后处理
         """
-        native_sender = getattr(self, "_native_sender", self.sender)
-        abort_scope = getattr(native_sender, "abort_scope", None)
-        if abort_scope is None:
-            return self._process_message_body(message, result)
-        with abort_scope(lambda: result.wait(0)):
-            return self._process_message_body(message, result)
+        # _active_result 供子类钩子在无权访问 result 的位置查询当前消息的中止状态。
+        self._active_result = result
+        try:
+            native_sender = getattr(self, "_native_sender", self.sender)
+            abort_scope = getattr(type(native_sender), "abort_scope", None)
+            if abort_scope is None:
+                return self._process_message_body(message, result)
+            with abort_scope(native_sender, lambda: result.wait(0)):
+                return self._process_message_body(message, result)
+        finally:
+            self._active_result = None
+
+    def _should_abort_current_message(self) -> bool:
+        """当前正在处理的消息是否已进入停机失败终态。"""
+        return bool(self._active_result is not None and self._active_result.wait(0))
 
     def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} in pool (type={message.msg_type})")

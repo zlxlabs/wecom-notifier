@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from itertools import groupby
 from types import SimpleNamespace
 
+from loguru import logger as loguru_logger
 import pytest
 
 from wecom_notifier.platforms.wecom import notifier as notifier_module
@@ -292,6 +293,80 @@ def test_stop_timeout_aborts_sender_retry_before_second_post(mode):
             assert result.error == STOP_TIMEOUT and result.is_success() is False
             assert (result.used_webhooks, result.segment_count) == ([], 0)
     finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("mode", ["single", "pool"])
+def test_debug_sink_block_across_stop_timeout_never_second_post(mode):
+    """同步 DEBUG sink 阻塞跨过停机超时后，释放 sink 也不得发出下一次 POST。"""
+    recorded = []
+    sink_blocked = threading.Event()
+    release = threading.Event()
+    first = ({"msgtype": "text", "text": {"content": "conn-drop"}} if mode == "single"
+             else {"msgtype": "markdown_v2", "markdown_v2": {"content": "hello"}})
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            recorded.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if mode == "pool":
+                payload = b'{"errcode":0}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.close_connection = True  # 中断首连，逼出第二次 Sending request 日志
+
+        def log_message(self, _format, *_args):
+            return
+
+    server, server_thread = _serve(Handler)
+    url = f"http://127.0.0.1:{server.server_port}/webhook"
+    sending_logs = []
+
+    def blocking_sink(message):
+        # filter 在 loguru handler 锁之前执行，非 Sending request 日志不得进入本 sink，
+        # 否则 stop_all 主线程日志会被阻塞中的 handler 锁卡住。
+        sending_logs.append(message.record["message"])
+        if len(sending_logs) == 2:
+            sink_blocked.set()
+            release.wait(15)
+
+    sink_id = loguru_logger.add(
+        blocking_sink, level="DEBUG",
+        filter=lambda record: (
+            record["extra"].get("library") == "wecom_notifier"
+            and record["message"].startswith("Sending request to webhook_id=")
+        ),
+    )
+    try:
+        with notifier_module.WeComNotifier(max_retries=1, retry_delay=0.2) as notifier:
+            target = url if mode == "single" else [url]
+            if mode == "single":
+                result = notifier.send_text(target, "conn-drop")
+            else:
+                result = notifier.send_markdown(target, "hello", mention_all=True)
+            registry = notifier.webhook_managers if mode == "single" else notifier.webhook_pools
+            thread = getattr(next(iter(registry.values())),
+                             "worker_thread" if mode == "single" else "scheduler_thread")
+            assert sink_blocked.wait(5)
+            assert recorded == [first]  # 第二次 POST 仍卡在同步 DEBUG sink 里
+            started = time.monotonic()
+            notifier.stop_all()
+            assert 4.5 <= time.monotonic() - started < 7.5
+            assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
+            frozen = (result.used_webhooks, result.segment_count)
+            release.set()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert recorded == [first]  # 释放 sink 后接收端也没有收到第二次 POST
+            assert (result.used_webhooks, result.segment_count) == frozen
+            assert result.error == STOP_TIMEOUT and result.is_success() is False
+    finally:
+        release.set()
+        loguru_logger.remove(sink_id)
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=2)
