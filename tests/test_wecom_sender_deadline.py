@@ -13,7 +13,7 @@ from wecom_notifier.platforms.wecom import sender
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
-def _stall_first_child(worker, marker, stall, pipe):
+def _stall_first_child(marker, stall, pipe):
     first = not marker.exists()
 
     def record(stage, host):
@@ -33,13 +33,13 @@ def _stall_first_child(worker, marker, stall, pipe):
         return real_getaddrinfo("127.0.0.1", port, *args, **kwargs)
 
     socket.getaddrinfo = getaddrinfo
-    worker(pipe)
+    sender._http_worker(pipe)
 
 
 @pytest.mark.parametrize("stall", ["dns", "pipe"])
 def test_send_timeout_reaps_worker_and_same_queue_recovers(monkeypatch, tmp_path, stall):
     marker = tmp_path / "events"
-    wrapped = functools.partial(_stall_first_child, getattr(sender, "_http_worker", None), marker, stall)
+    wrapped = functools.partial(_stall_first_child, marker, stall)
     monkeypatch.setattr(sender, "_http_worker", wrapped, raising=False)
     monkeypatch.setenv("no_proxy", "localhost")
     received = []
