@@ -121,7 +121,8 @@ class _HTTPWorker:
                     job = self._jobs.get()
         except Exception as error:
             # 将启动/管道故障交给原有发送错误处理；不复用失效管道。
-            job[0].set_exception(error)
+            # 不保留管道 traceback：其中可能仍有消息缓冲区的 memoryview。
+            job[0].set_exception(error.with_traceback(None))
         finally:
             self.close()
             if process is not None and process.pid is not None:
