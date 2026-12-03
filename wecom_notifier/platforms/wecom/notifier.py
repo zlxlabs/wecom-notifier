@@ -336,6 +336,7 @@ class WeComNotifier:
             workers = [*self.webhook_managers.values(), *self.webhook_pools.values()]
         for worker in workers:
             worker.stop()
+        self.sender.close()
 
     def __enter__(self):
         return self

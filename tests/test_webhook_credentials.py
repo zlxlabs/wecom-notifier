@@ -10,6 +10,9 @@ from wecom_notifier.platforms.feishu.notifier import FeishuNotifier
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
+pytestmark = pytest.mark.usefixtures("inline_wecom_http")
+
+
 WECom_URLS = [
     "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=FAKE-WECOM-ALPHA-6f24",
     "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=FAKE-WECOM-BRAVO-9a31",
