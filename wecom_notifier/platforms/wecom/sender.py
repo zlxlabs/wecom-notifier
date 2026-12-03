@@ -3,9 +3,12 @@
 """
 import base64
 import hashlib
+import multiprocessing
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
+from queue import Queue
 from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
@@ -32,6 +35,98 @@ from .constants import (
     MSG_TYPE_MARKDOWN_V2,
     MSG_TYPE_IMAGE
 )
+
+
+def _post(post, url, data, timeout):
+    """只回传 HTTP 状态、业务码或脱敏的异常类型，不回传响应体和 URL。"""
+    try:
+        response = post(url, json=data, timeout=timeout, headers={"Content-Type": "application/json"})
+        status = response.status_code
+        code = response.json().get('errcode') if 200 <= status < 300 else None
+        return status, code if type(code) in (int, float, bool) else None, None
+    except requests.Timeout:
+        return None, None, "timeout"
+    except requests.ConnectionError:
+        return None, None, "connection"
+    except Exception as error:
+        return None, None, type(error).__name__
+
+
+def _http_worker(pipe):
+    with pipe, requests.Session() as session:
+        while True:
+            url, data, timeout = pipe.recv()
+            # 原先每次调用都用新 Session；不跨 webhook 保留 Cookie。
+            session.cookies.clear()
+            pipe.send(_post(session.post, url, data, timeout))
+
+
+class _HTTPWorker:
+    """监控线程独占 spawn、管道和 join；调用线程只限时等待结果。"""
+
+    def __init__(self):
+        self._jobs = Queue()
+        self._lock = threading.Lock()
+        self._process = None
+        self._closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def exchange(self, deadline, should_abort, url, data, timeout):
+        result = Future()
+        self._jobs.put((result, deadline, should_abort, (url, data, timeout)))
+        try:
+            reply = result.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            raise requests.Timeout() from None
+        if time.monotonic() >= deadline:
+            raise requests.Timeout()
+        return reply
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._process is not None:
+                self._process.kill()
+            self._jobs.put(None)
+
+    def _run(self):
+        process = None
+        job = self._jobs.get()
+        try:
+            if job is None:
+                return
+            ctx = multiprocessing.get_context("spawn")
+            parent, child = ctx.Pipe()
+            with parent, child:
+                process = ctx.Process(target=_http_worker, args=(child,), daemon=True)
+                process.start()
+                child.close()
+                with self._lock:
+                    if self._closed:
+                        process.kill()
+                        return
+                    self._process = process
+                while job is not None:
+                    result, deadline, should_abort, payload = job
+                    if time.monotonic() >= deadline:
+                        result.set_exception(requests.Timeout())
+                    elif should_abort and should_abort():
+                        result.set_result((None, None, "aborted"))
+                    else:
+                        parent.send(payload)
+                        result.set_result(parent.recv())
+                    job = self._jobs.get()
+        except Exception as error:
+            # 将启动/管道故障交给原有发送错误处理；不复用失效管道。
+            job[0].set_exception(error)
+        finally:
+            self.close()
+            if process is not None and process.pid is not None:
+                process.join()
+                process.close()
 
 
 class RetryConfig:
@@ -61,12 +156,53 @@ class Sender:
 
         Args:
             retry_config: 重试配置
-            timeout: HTTP请求超时时间
+            timeout: 单次 HTTP 尝试的总时限（秒），同时用作连接和读取超时
         """
         self.logger = get_logger()
         self.retry_config = retry_config or RetryConfig()
         self.timeout = timeout
         self._abort_local = threading.local()
+        self._http_lock = threading.Lock()
+        self._idle_worker = None
+        self._closed = False
+
+    def close(self):
+        """关闭空闲进程，不再接受发送；进行中的尝试仍按其截止时间收尾。"""
+        with self._http_lock:
+            self._closed = True
+            worker, self._idle_worker = self._idle_worker, None
+        if worker is not None:
+            worker.close()
+            worker.thread.join()
+
+    def _post_once(self, url, data):
+        timeout = self.timeout
+        deadline = time.monotonic() + timeout
+        with self._http_lock:
+            if self._closed:
+                return None, None, "aborted"
+            worker, self._idle_worker = self._idle_worker, None
+        # 只缓存一个空闲进程；并发发送不等待卡在 DNS 的其它请求。
+        if worker is None:
+            worker = _HTTPWorker()
+        reusable = False
+        try:
+            reply = worker.exchange(
+                deadline, getattr(self._abort_local, "should_abort", None), url, data, timeout
+            )
+            reusable = True
+            return reply
+        finally:
+            with self._http_lock:
+                if reusable and not self._closed and self._idle_worker is None:
+                    self._idle_worker, worker = worker, None
+            if worker is not None:
+                worker.close()
+
+    def _unexpected_error(self, error_type, webhook_url):
+        error = WeComError(f"Unexpected error ({error_type})")
+        self.logger.error(f"{error} for webhook_id={webhook_identity(webhook_url)}")
+        return False, str(error)
 
     @contextmanager
     def abort_scope(self, should_abort: Optional[Callable[[], bool]]):
@@ -212,20 +348,18 @@ class Sender:
                 if self._should_abort():
                     return False, "Aborted after stop timeout"
 
-                response = requests.post(
-                    webhook_url,
-                    json=data,
-                    timeout=self.timeout,
-                    headers={"Content-Type": "application/json"}
-                )
+                status, errcode, error_type = self._post_once(webhook_url, data)
+                if error_type == "aborted":
+                    return False, "Aborted after stop timeout"
+                if error_type == "timeout":
+                    raise requests.Timeout()
+                if error_type == "connection":
+                    raise requests.ConnectionError()
+                if error_type is not None:
+                    return self._unexpected_error(error_type, webhook_url)
+                if not 200 <= status < 300:
+                    return False, f"HTTP {status}"
 
-                if not 200 <= response.status_code < 300:
-                    return False, f"HTTP {response.status_code}"
-
-                # 企微API返回格式: {"errcode": 0, "errmsg": "ok"}
-                result = response.json()
-
-                errcode = result.get('errcode')
                 safe_errcode = errcode if type(errcode) is int else "unknown"
 
                 if errcode == ERRCODE_SUCCESS:
@@ -294,12 +428,7 @@ class Sender:
                 )
 
             except Exception as e:
-                last_error = WeComError(f"Unexpected error ({type(e).__name__})")
-                self.logger.error(
-                    f"Unexpected error ({type(e).__name__}) for "
-                    f"webhook_id={webhook_identity(webhook_url)}"
-                )
-                return False, str(last_error)
+                return self._unexpected_error(type(e).__name__, webhook_url)
 
             # 处理网络错误重试
             if isinstance(last_error, NetworkError):

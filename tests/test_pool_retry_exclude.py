@@ -63,7 +63,9 @@ def test_retry_excludes_only_current_segment_failure(retry_to):
 
 
 @pytest.mark.parametrize("duplicate_a", [False, True], ids=["reuse-a", "skip-failed-duplicate-a"])
-def test_public_pool_retry_posts_each_page_to_a_url_at_most_once(monkeypatch, duplicate_a):
+def test_public_pool_retry_posts_each_page_to_a_url_at_most_once(
+    monkeypatch, duplicate_a, inline_wecom_http
+):
     a = "https://example.invalid/cgi-bin/webhook/send?key=a"
     b = "https://example.invalid/cgi-bin/webhook/send?key=b"
     urls = [a, a, b] if duplicate_a else [a, b]
