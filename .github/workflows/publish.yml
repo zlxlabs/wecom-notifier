@@ -169,51 +169,18 @@ jobs:
               raise SystemExit(f"PyPI version preflight returned HTTP {status}; existence is unknown")
           PY
 
+      - name: Check out the PyPI verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Publish with PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           packages-dir: ${{ runner.temp }}/wecom-notifier-dist
 
       - name: Verify published PyPI files and hashes
-        run: |
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          from urllib.request import Request, urlopen
-
-          version = os.environ["RELEASE_VERSION"]
-          directory = Path(os.environ["RUNNER_TEMP"]) / "wecom-notifier-dist"
-          filenames = [
-              f"wecom_notifier-{version}-py3-none-any.whl",
-              f"wecom_notifier-{version}.tar.gz",
-          ]
-          expected = {
-              filename: hashlib.sha256((directory / filename).read_bytes()).hexdigest()
-              for filename in filenames
-          }
-          url = f"https://pypi.org/pypi/wecom-notifier/{version}/json"
-          request = Request(url, headers={"Accept": "application/json", "User-Agent": "wecom-notifier-release-check"})
-          with urlopen(request, timeout=20) as response:
-              if response.status != 200:
-                  raise SystemExit(f"PyPI verification returned HTTP {response.status}")
-              payload = response.read(2_000_001)
-          if len(payload) > 2_000_000:
-              raise SystemExit("PyPI release metadata exceeded the 2 MB verification limit")
-          release = json.loads(payload)
-          info = release.get("info", {})
-          if info.get("name", "").lower().replace("_", "-") != "wecom-notifier" or info.get("version") != version:
-              raise SystemExit("PyPI returned unexpected project or version metadata")
-          files = {
-              item["filename"]: item.get("digests", {}).get("sha256")
-              for item in release.get("urls", [])
-          }
-          if set(files) != set(expected) or files != expected:
-              raise SystemExit("PyPI file list or SHA256 values differ from the built artifact")
-          for filename in sorted(expected):
-              print(f"PyPI verified {filename} sha256={expected[filename]}")
-          PY
+        run: python scripts/verify_pypi_release.py "$RELEASE_VERSION" "${{ runner.temp }}/wecom-notifier-dist"
 
       - name: Install exact version from the public PyPI index
         run: |
