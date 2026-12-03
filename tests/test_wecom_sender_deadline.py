@@ -24,7 +24,8 @@ from wecom_notifier.platforms.wecom.sender import RetryConfig, Sender
 def webhook(monkeypatch, request, tmp_path):
     monkeypatch.setenv("no_proxy", "localhost")
     received = []
-    scheme = getattr(request, "param", "http")
+    variant = getattr(request, "param", "http")
+    scheme = "https" if variant == "https" else "http"
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -33,6 +34,8 @@ def webhook(monkeypatch, request, tmp_path):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             received.append((self.headers["Host"], self.path, json.loads(body)))
             response = b'{"errcode": 0}'
+            if variant == "rate-limited" and self.path == "/other" and len(received) == 1:
+                response = b'{"errcode": 45009}'
             self.send_response(200)
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
@@ -75,6 +78,7 @@ def worker_probe(monkeypatch, tmp_path):
         (tmp_path / "sitecustomize.py").write_text(f'''
 import ctypes, json, os, socket, sys, threading, time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 if sys.argv[0] == "-m":
     marker = Path({str(marker)!r})
@@ -89,12 +93,16 @@ if sys.argv[0] == "-m":
         record("before_recv", "-")
         threading.Event().wait()
 
-    if mode in ("buffered", "startup"):
-        if mode == "buffered":
-            record("buffered", json.dumps(json.loads(sys.stdin.buffer.peek())))
+    if mode in ("buffered", "buffered-by-path", "startup"):
+        release = marker.with_name("release")
+        if mode.startswith("buffered"):
+            payload = json.loads(sys.stdin.buffer.peek())
+            if mode == "buffered-by-path":
+                release = marker.with_name("release-" + urlsplit(payload[0]).path.lstrip("/"))
+            record("buffered", json.dumps(payload))
         else:
             record("before_recv", "-")
-        while not marker.with_name("release").exists():
+        while not release.exists():
             time.sleep(0.02)
 
     real_getaddrinfo = socket.getaddrinfo
@@ -321,6 +329,70 @@ def test_stop_timeout_reaps_all_buffered_workers_before_release(webhook, worker_
     assert outcome == (False, "Worker stopped before message completed")
     assert single.wait(0) and not single.is_success() and single.error == outcome[1]
     assert pooled.wait(0) and not pooled.is_success() and pooled.error
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX child exit status")
+@pytest.mark.parametrize("webhook", ["rate-limited"], indirect=True)
+def test_stop_timeout_reaps_only_slow_queue_while_other_drains(
+    monkeypatch, webhook, worker_probe, worker_processes,
+):
+    marker = worker_probe("buffered-by-path")
+    url, host, _, received = webhook
+    slow_url, other_url = [f"{url.rsplit('/', 1)[0]}/{path}" for path in ("slow", "other")]
+    release_slow = marker.with_name("release-slow")
+    release_other = marker.with_name("release-other")
+    monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.RATE_LIMIT_WAIT_TIME", 0.01)
+    notifier = WeComNotifier(max_retries=0)
+    notifier.sender.timeout = 30
+    slow_payload = {"msgtype": "text", "text": {"content": "slow"}}
+    other_payload = {"msgtype": "text", "text": {"content": "other"}}
+    at_other_stop = []
+    try:
+        slow = notifier.send_text(slow_url, "slow")
+        other = notifier.send_text([other_url], "other")
+
+        def buffered_events():
+            text = marker.read_text() if marker.exists() else ""
+            return text.splitlines() if text.endswith("\n") and text.count("\n") >= 2 else None
+
+        expected = {slow_url: slow_payload, other_url: other_payload}
+        by_url = {}
+        for event in _wait_for(buffered_events):
+            stage, pid, wire = event.split(maxsplit=2)
+            target, payload, timeout, environment = json.loads(wire)
+            assert stage == "buffered" and payload == expected.pop(target)
+            assert timeout == 30 and environment["no_proxy"] == "localhost"
+            by_url[target] = int(pid)
+        by_pid = {proc.pid: proc for proc in worker_processes}
+        slow_process, other_process = (by_pid[by_url[target]] for target in (slow_url, other_url))
+        assert not expected and len(by_pid) == 2
+        assert slow_process is not other_process
+        assert received == [] and not slow.wait(0) and not other.wait(0)
+
+        pool = next(iter(notifier.webhook_pools.values()))
+        stop_pool = pool.stop
+
+        def stop_and_release_other():
+            # 此时首个队列已超时，第二队列才开始自己的排空窗口。
+            at_other_stop.append((slow_process.returncode, other_process.returncode))
+            release_other.touch()
+            return stop_pool()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "stop", stop_and_release_other)
+            outcome = notifier.stop_all()
+        assert at_other_stop == [(-signal.SIGKILL, None)]
+        assert slow_process.stdin.closed and slow_process.stdout.closed
+        assert outcome == (False, "Worker stopped before message completed")
+        assert slow.wait(0) and not slow.is_success() and slow.error == outcome[1]
+        assert other.wait(0) and other.is_success()
+        assert other_process.returncode is not None  # 所有队列等待结束后统一关闭。
+    finally:
+        release_other.touch()
+        release_slow.touch()
+        notifier.stop_all()
+    # /slow 放行后仍是 0 次 POST；/other 实收频控响应后成功重试。
+    assert received == [(host, "/other", other_payload)] * 2
 
 
 def test_abort_scope_reaps_buffered_worker(webhook, worker_probe, worker_processes):

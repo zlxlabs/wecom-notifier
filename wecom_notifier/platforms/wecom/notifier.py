@@ -333,15 +333,18 @@ class WeComNotifier:
         """停止所有管理器和池；若排空超时，回收 HTTP 进程后返回失败。"""
         with self._lock:
             self._stopped = True
-            workers = [*self.webhook_managers.values(), *self.webhook_pools.values()]
+            workers = [
+                *((manager, manager.worker_thread) for manager in self.webhook_managers.values()),
+                *((pool, pool.scheduler_thread) for pool in self.webhook_pools.values()),
+            ]
         outcome = (True, None)
-        for worker in workers:
+        for worker, thread in workers:
             stopped = worker.stop()
-            if not stopped[0] and outcome[0]:
-                outcome = stopped
-                self.sender.close()
-        if outcome[0]:
-            self.sender.close()
+            if not stopped[0]:
+                self.sender.reap_worker(thread)
+                if outcome[0]:
+                    outcome = stopped
+        self.sender.close()
         return outcome
 
     def __enter__(self):

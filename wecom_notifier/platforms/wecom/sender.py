@@ -76,15 +76,18 @@ class _HTTPWorker:
         self._jobs = Queue()
         self._lock = threading.Lock()
         self._process = None
-        self._closed = False
+        self.closed = False
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def exchange(self, deadline, should_abort, url, data, timeout):
+        # Sender 已登记当前 worker；检查后若发生停机，停机方仍能找到它。
+        if should_abort is not None and should_abort():
+            return None, None, "aborted"
         result = Future()
         payload = (url, data, timeout, _http_environment())
         with self._lock:
-            if self._closed:
+            if self.closed:
                 return None, None, "aborted"
             self._jobs.put((result, deadline, payload))
         while True:
@@ -104,9 +107,9 @@ class _HTTPWorker:
 
     def close(self):
         with self._lock:
-            if self._closed:
+            if self.closed:
                 return
-            self._closed = True
+            self.closed = True
             if self._process is not None:
                 self._process.kill()
             self._jobs.put(None)
@@ -129,7 +132,7 @@ class _HTTPWorker:
             ) as process:
                 try:
                     with self._lock:
-                        if self._closed:
+                        if self.closed:
                             process.kill()
                             result.set_result((None, None, "aborted"))
                             return
@@ -195,8 +198,18 @@ class Sender:
         self._abort_local = threading.local()
         self._http_lock = threading.Lock()
         self._idle_worker = None
-        self._workers = set()
+        self._workers: Dict[_HTTPWorker, Optional[threading.Thread]] = {}
         self._closed = False
+
+    def reap_worker(self, owner: threading.Thread):
+        """在队列发布停机失败后，仅终止并回收该队列的在途 HTTP 进程。"""
+        with self._http_lock:
+            worker = next((worker for worker, thread in self._workers.items() if thread is owner), None)
+            if worker is None:
+                return
+            # 与归还空闲缓存串行，避免把已被终止的进程交给其他队列。
+            worker.close()
+        worker.thread.join()
 
     def close(self):
         """不再接受发送，终止并回收所有空闲、启动中和在途的进程。"""
@@ -211,7 +224,8 @@ class Sender:
         for worker in workers:
             worker.thread.join()
         with self._http_lock:
-            self._workers.difference_update(workers)
+            for worker in workers:
+                self._workers.pop(worker, None)
 
     def _post_once(self, url, data):
         timeout = self.timeout
@@ -223,25 +237,26 @@ class Sender:
             # 只缓存一个空闲进程；并发发送不等待卡在 DNS 的其它请求。
             if idle is None:
                 worker = _HTTPWorker()
-                self._workers.add(worker)
             else:
                 worker, cleanup = idle
                 cleanup.detach()
+            self._workers[worker] = threading.current_thread()
         reusable = False
         try:
             check = self._should_abort if getattr(self._abort_local, "should_abort", None) is not None else None
             reply = worker.exchange(deadline, check, url, data, timeout)
-            reusable = True
+            reusable = reply[2] != "aborted"
             return reply
         finally:
             with self._http_lock:
-                if reusable and not self._closed and self._idle_worker is None:
+                if reusable and not self._closed and not worker.closed and self._idle_worker is None:
                     self._idle_worker = (worker, weakref.finalize(self, worker.close_and_join))
+                    self._workers[worker] = None  # 空闲进程不再属于上一个队列。
                     worker = None
             if worker is not None:
                 worker.close_and_join()
                 with self._http_lock:
-                    self._workers.discard(worker)
+                    self._workers.pop(worker, None)
 
     def _unexpected_error(self, error_type, webhook_url):
         error = WeComError(f"Unexpected error ({error_type})")
@@ -260,9 +275,7 @@ class Sender:
 
     def _should_abort(self) -> bool:
         should_abort = getattr(self._abort_local, "should_abort", None)
-        if should_abort is not None and should_abort():
-            self.close()
-        return self._closed
+        return self._closed or bool(should_abort and should_abort())
 
     def send_text(
             self,
