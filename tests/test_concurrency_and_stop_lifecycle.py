@@ -33,7 +33,7 @@ def route(request):
 
 
 @pytest.fixture
-def transport(monkeypatch):
+def transport(monkeypatch, inline_wecom_http):
     def install(before_reply=None):
         sent = []
 

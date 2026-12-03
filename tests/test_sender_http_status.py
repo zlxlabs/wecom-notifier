@@ -8,6 +8,8 @@ from wecom_notifier.platforms.feishu.notifier import FeishuNotifier
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
+pytestmark = pytest.mark.usefixtures("inline_wecom_http")
+
 CONTENT = "状态码测试"
 FEISHU_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fake"
 FEISHU_PAYLOAD = {"msg_type": "text", "content": {"text": CONTENT}}
