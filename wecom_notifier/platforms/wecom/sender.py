@@ -124,8 +124,8 @@ class _HTTPWorker:
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                # POSIX 上较早的 CPython 要求 close_fds=False 才走 posix_spawn。
-                close_fds=os.name != "posix",
+                # 较早的 POSIX CPython 仅在 close_fds=False 时支持此快速路径。
+                close_fds=os.name != "posix" or hasattr(os, "POSIX_SPAWN_CLOSEFROM"),
             ) as process:
                 try:
                     with self._lock:

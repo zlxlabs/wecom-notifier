@@ -117,7 +117,7 @@ def test_stop_drains_messages_already_enqueued(route, transport, use_context):
         assert entered.wait(2)
         results.extend(notifier.send_text(target, str(i)) for i in range(1, 4))
     if not use_context:
-        notifier.stop_all()
+        assert notifier.stop_all() == (True, None)
 
     worker = next(iter(registry.values()))
     assert not getattr(worker, thread_attr).is_alive()
@@ -192,8 +192,8 @@ def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
             worker = next(iter(registry.values()))
             thread = worker.worker_thread if single else worker.scheduler_thread
             assert entered.wait(2) and not result.wait(0)
-            notifier.stop_all()
-            assert thread.is_alive()
+            # 停机现在会强杀 HTTP 子进程；队列线程可能已经收尾，不以其存活证明超时。
+            assert notifier.stop_all() == (False, STOP_TIMEOUT)
             assert result.wait(0) and result.error == STOP_TIMEOUT and not result.is_success()
             fields = (len(result.used_webhooks), result.segment_count)
             assert fields == (0, 0)
