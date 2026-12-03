@@ -330,12 +330,19 @@ class WeComNotifier:
         return hashlib.md5(key_string.encode()).hexdigest()
 
     def stop_all(self):
-        """停止所有Webhook管理器和池"""
+        """停止所有管理器和池；若排空超时，回收 HTTP 进程后返回失败。"""
         with self._lock:
             self._stopped = True
             workers = [*self.webhook_managers.values(), *self.webhook_pools.values()]
+        outcome = (True, None)
         for worker in workers:
-            worker.stop()
+            stopped = worker.stop()
+            if not stopped[0] and outcome[0]:
+                outcome = stopped
+                self.sender.close()
+        if outcome[0]:
+            self.sender.close()
+        return outcome
 
     def __enter__(self):
         return self

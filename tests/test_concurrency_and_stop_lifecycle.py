@@ -33,7 +33,7 @@ def route(request):
 
 
 @pytest.fixture
-def transport(monkeypatch):
+def transport(monkeypatch, inline_wecom_http):
     def install(before_reply=None):
         sent = []
 
@@ -117,7 +117,7 @@ def test_stop_drains_messages_already_enqueued(route, transport, use_context):
         assert entered.wait(2)
         results.extend(notifier.send_text(target, str(i)) for i in range(1, 4))
     if not use_context:
-        notifier.stop_all()
+        assert notifier.stop_all() == (True, None)
 
     worker = next(iter(registry.values()))
     assert not getattr(worker, thread_attr).is_alive()
@@ -192,8 +192,8 @@ def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
             worker = next(iter(registry.values()))
             thread = worker.worker_thread if single else worker.scheduler_thread
             assert entered.wait(2) and not result.wait(0)
-            notifier.stop_all()
-            assert thread.is_alive()
+            # 停机现在会强杀 HTTP 子进程；队列线程可能已经收尾，不以其存活证明超时。
+            assert notifier.stop_all() == (False, STOP_TIMEOUT)
             assert result.wait(0) and result.error == STOP_TIMEOUT and not result.is_success()
             fields = (len(result.used_webhooks), result.segment_count)
             assert fields == (0, 0)
@@ -256,7 +256,7 @@ def _serve(handler):
 
 @pytest.mark.parametrize("mode", ["single", "pool"])
 def test_stop_timeout_aborts_sender_retry_before_second_post(mode):
-    """读超时发生在停机失败发布之后时，不得自动发出下一次重试 POST。"""
+    """停机必须中止正在等响应的进程，不等待原 HTTP 截止时间或重试 POST。"""
     recorded = []
     first = threading.Event()
 
@@ -282,12 +282,11 @@ def test_stop_timeout_aborts_sender_retry_before_second_post(mode):
             worker = next(iter(registry.values()))
             thread = worker.worker_thread if mode == "single" else worker.scheduler_thread
             started = time.monotonic()
-            notifier.stop_all()
+            assert notifier.stop_all() == (False, STOP_TIMEOUT)
             assert 4.5 <= time.monotonic() - started < 7.5
-            assert thread.is_alive()
             assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
             assert (result.used_webhooks, result.segment_count) == ([], 0)
-            thread.join(timeout=12)
+            thread.join(timeout=3)
             assert not thread.is_alive()
             assert recorded == [{"msgtype": "text", "text": {"content": "retry-once"}}]
             assert result.error == STOP_TIMEOUT and result.is_success() is False
