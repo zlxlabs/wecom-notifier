@@ -11,6 +11,9 @@ from wecom_notifier.platforms.feishu.notifier import FeishuNotifier
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
+pytestmark = pytest.mark.usefixtures("inline_wecom_http")
+
+
 class _Response:
     status_code = 200
 
