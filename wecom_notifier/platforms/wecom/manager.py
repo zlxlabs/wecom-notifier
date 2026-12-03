@@ -320,11 +320,14 @@ class WebhookManager:
                 self._stop_flag.set()
                 self.message_queue.put(None)  # 哨兵排在所有已接受的消息后面
         self.worker_thread.join(timeout=5)
-        if self.worker_thread.is_alive():
-            with self._lock:
-                for result in self._pending_results:
-                    result.mark_failed("Worker stopped before message completed")
-                self._pending_results.clear()
+        if not self.worker_thread.is_alive():
+            return True, None
+        error = "Worker stopped before message completed"
+        with self._lock:
+            for result in self._pending_results:
+                result.mark_failed(error)
+            self._pending_results.clear()
+        return False, error
 
     def __del__(self):
         """析构函数"""
