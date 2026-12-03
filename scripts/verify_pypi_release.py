@@ -39,7 +39,24 @@ def verify_release(
             with urlopen(request, timeout=min(20, remaining)) as response:
                 if response.status != 200:
                     raise SystemExit(f"PyPI verification returned HTTP {response.status}")
-                payload = response.read(MAX_PAYLOAD_BYTES + 1)
+                # urllib exposes the HTTPResponse socket via its buffered body stream.
+                raw = getattr(getattr(response, "fp", None), "raw", None)
+                sock = getattr(raw, "_sock", None)
+                read_timeout = sock.gettimeout() if sock is not None else None
+                read_chunk = getattr(response, "read1", response.read)
+                payload = bytearray()
+                while len(payload) <= MAX_PAYLOAD_BYTES:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("deadline reached while reading the response body")
+                    if sock is not None and not response.isclosed():
+                        sock.settimeout(min(read_timeout, remaining) if read_timeout is not None else remaining)
+                    chunk = read_chunk(min(8192, MAX_PAYLOAD_BYTES + 1 - len(payload)))
+                    if monotonic() >= deadline:
+                        raise TimeoutError("deadline reached while reading the response body")
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
         except HTTPError as error:
             status = error.code
             error.close()
@@ -48,6 +65,8 @@ def verify_release(
                 raise SystemExit(f"PyPI verification returned {last_observation}") from None
         except URLError as error:
             last_observation = f"URL error: {error.reason}"
+        except TimeoutError as error:
+            last_observation = f"TimeoutError: {error}"
         else:
             if len(payload) > MAX_PAYLOAD_BYTES:
                 raise SystemExit(f"PyPI HTTP 200: release metadata exceeded {MAX_PAYLOAD_BYTES} bytes")

@@ -7,6 +7,11 @@ import re
 import runpy
 import subprocess
 from collections import deque
+from contextlib import ExitStack
+from http.client import HTTPResponse
+from socket import socketpair
+from threading import Event, Thread
+from time import monotonic
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -26,6 +31,22 @@ def distributions(tmp_path):
         (tmp_path / filename).write_bytes(data)
         hashes[filename] = hashlib.sha256(data).hexdigest()
     return tmp_path, hashes
+
+
+@pytest.fixture
+def wire_response():
+    with ExitStack() as connections:
+        def open_response(length, initial, *, timeout):
+            client, peer = socketpair()
+            connections.enter_context(client)
+            connections.enter_context(peer)
+            client.settimeout(timeout)
+            peer.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + initial)
+            response = connections.enter_context(HTTPResponse(client))
+            response.begin()
+            return response, peer
+
+        yield open_response
 
 
 def metadata(hashes, *, name="wecom_notifier", version=VERSION):
@@ -105,6 +126,65 @@ def test_url_error_retries(distributions):
     poller.verify(directory)
     assert poller.calls == [(URL, 20), (URL, 20)]
     assert poller.sleeps == [10]
+
+
+def test_response_body_timeout_retries(distributions, wire_response, capsys):
+    directory, hashes = distributions
+    payload = metadata(hashes)
+    calls = []
+    sleeps = []
+
+    def open_response(request, timeout):
+        calls.append((request.full_url, timeout))
+        initial = payload[:1] if len(calls) == 1 else payload
+        # Shorten only the real socket timeout; verification still has its default 120s budget.
+        return wire_response(len(payload), initial, timeout=0.05)[0]
+
+    runpy.run_path(str(SCRIPT))["verify_release"](
+        VERSION, directory, urlopen=open_response, sleep=sleeps.append,
+    )
+    assert calls == [(URL, 20), (URL, 20)]
+    assert sleeps == [10]
+    output = capsys.readouterr().out
+    assert_evidence(output, hashes)
+    assert "PyPI verified both distributions and SHA256 values" in output
+
+
+def test_trickling_response_body_stops_at_total_deadline(distributions, wire_response, capsys):
+    directory, hashes = distributions
+    payload = metadata(hashes)
+    response, peer = wire_response(len(payload), b"", timeout=0.8)
+    stopped = Event()
+    calls = []
+
+    def open_response(request, timeout):
+        calls.append(request.full_url)
+        return response
+
+    def trickle():
+        # Fragments arrive around .35s, .75s, 1.15s and 1.55s. The third read
+        # must time out before its next fragment, not merely check the clock after it.
+        for delay, chunk in zip((0.35, 0.4, 0.4, 0.4), (payload[:1], payload[1:2], payload[2:3], payload[3:])):
+            if stopped.wait(delay):
+                return
+            peer.sendall(chunk)
+
+    verify = runpy.run_path(str(SCRIPT))["verify_release"]
+    writer = Thread(target=trickle)
+    started = monotonic()
+    writer.start()
+    try:
+        with pytest.raises(SystemExit, match=r"timed out after 0\.8s; last observation: TimeoutError:") as failure:
+            verify(VERSION, directory, timeout=0.8, interval=0, urlopen=open_response)
+        elapsed = monotonic() - started
+    finally:
+        stopped.set()
+        writer.join()
+
+    assert failure.value.code != 0
+    assert calls == [URL]
+    assert 0.75 <= elapsed < 1.05
+    assert_evidence(capsys.readouterr().out, hashes)
 
 
 def test_partial_file_list_retries(distributions):
@@ -192,6 +272,9 @@ def test_publish_workflow_passes_version_and_artifact_directory(tmp_path):
     workflow = (ROOT / ".github/workflows/publish.yml").read_text()
     publish = workflow.split("\n  publish:\n", 1)[1]
     checkout = publish.index("      - name: Check out the PyPI verifier")
+    checkout_step = publish[checkout:].split("\n      - ", 1)[0]
+    assert re.search(r"^          persist-credentials: false[ \t]*$", checkout_step, re.MULTILINE)
+    assert not re.search(r"""^\s*['"]?(?:repository|ref)['"]?\s*:""", checkout_step, re.MULTILINE)
     trusted_upload = publish.index("      - name: Publish with PyPI Trusted Publishing")
     step = re.search(
         r"^      - name: Verify published PyPI files and hashes\n        run: (.+)$",
