@@ -9,10 +9,11 @@ import subprocess
 from collections import deque
 from contextlib import ExitStack
 from http.client import HTTPResponse
-from socket import socketpair
+from socket import socket, socketpair
 from threading import Event, Thread
 from time import monotonic
 from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -187,6 +188,67 @@ def test_trickling_response_body_stops_at_total_deadline(distributions, wire_res
     assert_evidence(capsys.readouterr().out, hashes)
 
 
+@pytest.mark.parametrize("phase", ["headers", "chunked-trailers"])
+def test_trickling_http_framing_stops_at_total_deadline(distributions, capsys, monkeypatch, phase):
+    directory, hashes = distributions
+    payload = metadata(hashes)
+    if phase == "headers":
+        initial = b"HTTP/1.1 200 OK\r\n"
+        final = f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+    else:
+        initial = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n"
+        )
+        final = b"\r\n"
+    intermediate = (b"X-First: a\r\n", b"X-Second: b\r\n")
+    stopped = Event()
+    sent = []
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    verify = runpy.run_path(str(SCRIPT))["verify_release"]
+
+    with socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(2)
+        local_url = f"http://127.0.0.1:{server.getsockname()[1]}/release"
+
+        def open_response(request, timeout):
+            return urlopen(Request(local_url, headers=request.headers), timeout=timeout)
+
+        def trickle():
+            conn, _ = server.accept()
+            with conn, conn.makefile("rb") as stream:
+                conn.settimeout(2)
+                for line in stream:
+                    if line == b"\r\n":
+                        break
+                # Every gap is below the socket idle timeout, but the final bytes
+                # would arrive after the total deadline (around 1.30s).
+                for delay, data in zip((0, 0.25, 0.40, 0.65), (initial, *intermediate, final)):
+                    if stopped.wait(delay):
+                        return
+                    conn.sendall(data)
+                    sent.append(data)
+
+        writer = Thread(target=trickle)
+        writer.start()
+        started = monotonic()
+        try:
+            with pytest.raises(SystemExit, match=r"timed out after 0\.8s; last observation: TimeoutError:") as failure:
+                verify(VERSION, directory, timeout=0.8, urlopen=open_response)
+            elapsed = monotonic() - started
+        finally:
+            stopped.set()
+            writer.join()
+
+    assert failure.value.code != 0
+    assert 0.75 <= elapsed < 1.05
+    assert str(failure.value).endswith("TimeoutError: deadline reached")
+    assert sent == [initial, *intermediate]
+    assert_evidence(capsys.readouterr().out, hashes)
+
+
 def test_partial_file_list_retries(distributions):
     directory, hashes = distributions
     poller = Poller(metadata({WHEEL: hashes[WHEEL]}), metadata(hashes))
@@ -266,6 +328,39 @@ def test_unexpected_published_file_fails_immediately(distributions):
         poller.verify(directory)
     assert poller.calls == [(URL, 20)]
     assert poller.sleeps == []
+
+
+@pytest.mark.parametrize("position", [0, 2], ids=["bad-digest-first", "bad-digest-last"])
+def test_duplicate_published_filename_fails_immediately(distributions, capsys, position):
+    directory, hashes = distributions
+    release = json.loads(metadata(hashes))
+    release["urls"].insert(position, {"filename": WHEEL, "digests": {"sha256": "0" * 64}})
+    poller = Poller(json.dumps(release).encode())
+    with pytest.raises(SystemExit, match=rf"PyPI HTTP 200: duplicate file entry for {re.escape(WHEEL)}$") as failure:
+        poller.verify(directory)
+    assert failure.value.code != 0
+    assert poller.calls == [(URL, 20)]
+    assert poller.sleeps == []
+    assert_evidence(capsys.readouterr().out, hashes)
+
+
+@pytest.mark.parametrize(("urls", "detail"), [
+    ({"filename": WHEEL}, "list"),
+    (["not an object"], "entry"),
+    ([{}], "entry"),
+    ([{"filename": 123}], "entry"),
+])
+def test_invalid_release_file_metadata_fails_immediately(distributions, capsys, urls, detail):
+    directory, hashes = distributions
+    release = json.loads(metadata(hashes))
+    release["urls"] = urls
+    poller = Poller(json.dumps(release).encode())
+    with pytest.raises(SystemExit, match=rf"PyPI HTTP 200: invalid release file {detail}$") as failure:
+        poller.verify(directory)
+    assert failure.value.code != 0
+    assert poller.calls == [(URL, 20)]
+    assert poller.sleeps == []
+    assert_evidence(capsys.readouterr().out, hashes)
 
 
 def test_publish_workflow_passes_version_and_artifact_directory(tmp_path):
