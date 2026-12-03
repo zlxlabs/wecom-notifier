@@ -27,3 +27,11 @@
 ## 四、流程摩擦记录
 
 - `#16` 在 PR #26 与 PR #27 合入后全部子项落地并关闭；`#10-B` 因涉及 `.github/workflows/publish.yml` 验证根未在本轮夜间直接修改工作流文件。
+
+
+## 余项清零与最终收口（2026-12-03）
+- **#15（CE-4 HTTP 传输层解耦与子进程超时回收）**：
+  - **Consult 采纳与驳回**：采纳 `codex-astra`（`20261203-120628-codex-astra-09e2bb`）将 HTTP 传输解耦为短生命周期独立子进程 worker 并在 `notifier` 逐队列停机回收的根治方案；无驳回项。
+  - **PR 与落地**：[PR #33](https://github.com/zlxlabs/wecom-notifier/pull/33)（`wcn-k4e`，head `efa7aef7de742b8e4aa6e4bb79e54ebd6ba3d90b`，`wcn-r33` 终审 `PASS` `230 passed` on Python 3.14.3 & 3.11.15，`gate` `47053978408` SUCCESS）合并，merge commit `92eeac96e1b07764f405b508b235c9a1d6b1897d`（本仓为 PyPI 库，无 `deploy.yml`）。`wcn-r33` 记录两项非阻断兼容性注记（缺失 `POSIX_SPAWN_CLOSEFROM` 时的 `close_fds=False` 及复用进程 `NETRC` 变更）。
+  - **Issue 关闭**：`#15` 已带合并 SHA 证据关闭。
+- **#10（10-B 留待用户确认）**：修改 `.github/workflows/publish.yml:184-196` 为 PyPI 上传后有界轮询，动及发布 workflow，已整理为单条确认问题报用户。
