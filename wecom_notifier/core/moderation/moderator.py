@@ -170,20 +170,30 @@ class ContentModerator:
         matches = self.filter.detect(content)
         detected_words = list(set(match.word for match in matches))
 
-        # 去除敏感词后取前50字符作为预览
+        # 命中区间用占位符替换后取前50字符作为预览
         preview = self._create_preview(content, matches)
 
-        alert_message = f"""⚠️ 敏感内容已拦截
+        alert_header = f"""⚠️ 敏感内容已拦截
 
 消息ID: {message_id}
 时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-原始内容预览: {preview}"""
+原始内容预览: """
+        alert_message = alert_header + preview
+
+        # 最终告警整串复检：占位符与剩余文本、截断边界仍可能拼出词表中的词，
+        # 命中则整段预览换成兜底文案，不抛异常（#53）
+        if self.filter.detect(alert_message):
+            self.logger.warning(
+                f"Block alert for message {message_id} still matches sensitive word(s) "
+                "after masking preview, masking whole preview"
+            )
+            alert_message = alert_header + "[内容已脱敏]"
 
         return alert_message
 
     def _create_preview(self, content: str, matches: list, max_length: int = 50) -> str:
         """
-        创建内容预览（去除敏感词）
+        创建内容预览（命中区间用占位符替换）
 
         Args:
             content: 原始内容
@@ -193,12 +203,24 @@ class ContentModerator:
         Returns:
             str: 预览文本
         """
-        # 去除所有敏感词
-        result = content
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
+        # 重叠/相邻的命中区间先合并，再用占位符替换；不删除，避免两侧字符拼出新词（#53）
+        spans = sorted((match.start_pos, match.end_pos) for match in matches)
+        merged = []
+        for start, end in spans:
+            if merged and start <= merged[-1][1]:
+                previous_start, previous_end = merged[-1]
+                merged[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged.append((start, end))
 
-        for match in sorted_matches:
-            result = result[:match.start_pos] + result[match.end_pos:]
+        # 占位符与 replace 策略的默认替换文本一致
+        parts = []
+        cursor = 0
+        for start, end in merged:
+            parts.extend((content[cursor:start], "[敏感词]"))
+            cursor = end
+        parts.append(content[cursor:])
+        result = "".join(parts)
 
         # 去除多余的空白
         result = ' '.join(result.split())

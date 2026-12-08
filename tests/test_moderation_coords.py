@@ -37,3 +37,45 @@ def test_replace_maps_expanding_words_and_merges_multiple_spans(make_moderator):
     assert moderator.moderate("Lİ İBCd/i\u0307BCd-İeFgHI!İ") == (
         "Lİ [敏感词]/[敏感词]-İ[敏感词][敏感词]!İ"
     )
+
+
+@pytest.mark.parametrize(
+    "words, content, expected_preview",
+    [
+        # 删掉「X」会把两侧拼成词表里的「机密」：命中区间须用占位符替换，不能删除（#53）
+        (["机密", "X"], "机X密你好", "机[敏感词]密你好"),
+        (["机密", "X"], "机X密\n\n你好", "机[敏感词]密 你好"),
+        # 重叠/相邻命中先合并，只留一个占位符
+        (["abc", "bcd"], "XabcdY", "X[敏感词]Y"),
+        (["ab", "cd"], "XabcdY", "X[敏感词]Y"),
+        # 预览长度 50 截断规则不变：「机[敏感词]密」7 字 + 43 个「好」+ 省略号
+        (["机密", "X"], "机X密" + "好" * 60, "机[敏感词]密" + "好" * 43 + "..."),
+    ],
+)
+def test_block_alert_preview_masks_hit_spans_instead_of_deleting_them(
+    make_moderator, words, content, expected_preview
+):
+    moderator = make_moderator(words)
+    alert = moderator.create_block_alert(content, "msg-1")
+    assert alert.endswith(f"原始内容预览: {expected_preview}")
+    assert moderator.filter.detect(alert) == []
+
+
+def test_block_alert_masks_whole_preview_when_final_alert_still_matches(make_moderator):
+    # 词表含占位符文字「敏感词」：占位替换后的预览仍会被检出 → 整段预览换成兜底文案
+    moderator = make_moderator(["机密", "X", "敏感词"])
+    alert = moderator.create_block_alert("机X密你好", "msg-1")
+    assert alert.endswith("原始内容预览: [内容已脱敏]")
+    assert "[敏感词]" not in alert
+    assert "机密" not in alert
+    assert moderator.filter.detect(alert) == []
+
+
+def test_block_alert_template_word_in_list_also_masks_preview(make_moderator):
+    # 卡面验收词表 ['敏感','X']：固定标题「敏感内容已拦截」本身含「敏感」，整串复检必命中，
+    # 同样走兜底；用户正文不再贡献任何词表词，仅固定标题保留该词。
+    moderator = make_moderator(["敏感", "X"])
+    alert = moderator.create_block_alert("敏X感你好", "msg-1")
+    assert alert.endswith("原始内容预览: [内容已脱敏]")
+    assert "敏X感" not in alert
+    assert alert.count("敏感") == 1
