@@ -37,3 +37,11 @@ def test_replace_maps_expanding_words_and_merges_multiple_spans(make_moderator):
     assert moderator.moderate("Lİ İBCd/i\u0307BCd-İeFgHI!İ") == (
         "Lİ [敏感词]/[敏感词]-İ[敏感词][敏感词]!İ"
     )
+
+
+def test_block_preview_does_not_splice_sensitive_words(make_moderator):
+    moderator = make_moderator(["敏感", "X"])
+    alert = moderator.create_block_alert("敏X感你好", "msg-1")
+    preview = alert.split("原始内容预览: ", 1)[1]
+    assert "敏感" not in preview
+    assert moderator.filter.detect(preview) == []

@@ -183,7 +183,7 @@ class ContentModerator:
 
     def _create_preview(self, content: str, matches: list, max_length: int = 50) -> str:
         """
-        创建内容预览（去除敏感词）
+        创建内容预览（脱敏敏感词）
 
         Args:
             content: 原始内容
@@ -193,18 +193,26 @@ class ContentModerator:
         Returns:
             str: 预览文本
         """
-        # 去除所有敏感词
-        result = content
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
+        # 用占位符替换敏感词区间，避免删除后两侧字符拼接出新的敏感词
+        spans = sorted((m.start_pos, m.end_pos) for m in matches)
+        merged: list[list[int]] = []
+        for start, end in spans:
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
 
-        for match in sorted_matches:
-            result = result[:match.start_pos] + result[match.end_pos:]
+        result = content
+        for start, end in reversed(merged):
+            result = result[:start] + "[***]" + result[end:]
 
         # 去除多余的空白
         result = ' '.join(result.split())
 
         # 截取前N个字符
         if len(result) > max_length:
-            return result[:max_length] + "..."
-        else:
-            return result
+            result = result[:max_length] + "..."
+
+        if self.filter.detect(result):
+            return "[内容已脱敏]"
+        return result
