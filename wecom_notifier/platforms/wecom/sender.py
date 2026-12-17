@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -52,6 +53,26 @@ def _http_environment():
             if value is not None:
                 snapshot[name] = value
     return snapshot
+
+
+_PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _worker_environment():
+    """让子进程能导入父进程实际使用的这份 wecom_notifier，即使父进程只改了 sys.path。"""
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = _PACKAGE_PARENT if not existing else _PACKAGE_PARENT + os.pathsep + existing
+    return env
+
+
+def _worker_stderr_first_line(stderr_file):
+    """读取子进程 stderr 的首行，用于在启动失败时保留异常类型。"""
+    try:
+        stderr_file.seek(0)
+        return stderr_file.readline().decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
 
 
 def _post(post, url, data, timeout):
@@ -123,10 +144,12 @@ class _HTTPWorker:
         if job is None:
             return
         result = job[0]
+        stderr_file = tempfile.TemporaryFile()
         try:
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
+                env=_worker_environment(),
                 # 较早的 POSIX CPython 仅在 close_fds=False 时支持此快速路径。
                 close_fds=os.name != "posix" or hasattr(os, "POSIX_SPAWN_CLOSEFROM"),
             ) as process:
@@ -146,7 +169,10 @@ class _HTTPWorker:
                         process.stdin.flush()
                         line = process.stdout.readline()
                         if not line:
-                            raise EOFError("HTTP worker exited without a reply")
+                            detail = _worker_stderr_first_line(stderr_file)
+                            if detail:
+                                get_logger().error("HTTP worker exited without a reply: {}", detail)
+                            raise EOFError("HTTP worker exited without a reply" + (f": {detail}" if detail else ""))
                         reply = json.loads(line)
                         del payload
                         result.set_result(reply)
@@ -161,6 +187,7 @@ class _HTTPWorker:
             result.set_exception(error.with_traceback(None))
         finally:
             self.close()
+            stderr_file.close()
 
 
 class RetryConfig:
