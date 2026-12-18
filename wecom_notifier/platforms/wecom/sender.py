@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import site
 import subprocess
 import sys
 import tempfile
@@ -58,9 +59,29 @@ def _http_environment():
 _PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
+def _is_default_site_package_parent(path):
+    """普通安装的 site-packages 已由子进程默认提供，前置到 PYTHONPATH 会压过标准库。"""
+    candidates = []
+    try:
+        candidates.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        candidates.append(site.getusersitepackages())
+    except Exception:
+        pass
+    target = os.path.normcase(os.path.realpath(path))
+    return any(
+        candidate and os.path.normcase(os.path.realpath(candidate)) == target
+        for candidate in candidates
+    )
+
+
 def _worker_environment():
     """让子进程能导入父进程实际使用的这份 wecom_notifier，即使父进程只改了 sys.path。"""
     env = os.environ.copy()
+    if _is_default_site_package_parent(_PACKAGE_PARENT):
+        return env
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = _PACKAGE_PARENT if not existing else _PACKAGE_PARENT + os.pathsep + existing
     return env
@@ -68,6 +89,8 @@ def _worker_environment():
 
 def _worker_stderr_first_line(stderr_file):
     """读取子进程 stderr 的首行，用于在启动失败时保留异常类型。"""
+    if stderr_file is None:
+        return ""
     try:
         stderr_file.seek(0)
         return stderr_file.readline().decode("utf-8", "replace").strip()
@@ -144,11 +167,17 @@ class _HTTPWorker:
         if job is None:
             return
         result = job[0]
-        stderr_file = tempfile.TemporaryFile()
+        stderr_file = None
         try:
+            try:
+                stderr_file = tempfile.TemporaryFile()
+            except OSError:
+                # 只读部署可能没有可写临时目录；降级到 DEVNULL，不让诊断捕获阻塞发送。
+                pass
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr_file if stderr_file is not None else subprocess.DEVNULL,
                 env=_worker_environment(),
                 # 较早的 POSIX CPython 仅在 close_fds=False 时支持此快速路径。
                 close_fds=os.name != "posix" or hasattr(os, "POSIX_SPAWN_CLOSEFROM"),
@@ -187,7 +216,8 @@ class _HTTPWorker:
             result.set_exception(error.with_traceback(None))
         finally:
             self.close()
-            stderr_file.close()
+            if stderr_file is not None:
+                stderr_file.close()
 
 
 class RetryConfig:
