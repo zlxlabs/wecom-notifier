@@ -1,4 +1,5 @@
 import ctypes
+import functools
 import gc
 import json
 import os
@@ -54,7 +55,9 @@ def webhook(monkeypatch, request, tmp_path):
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert, key)
             server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=functools.partial(server.serve_forever, poll_interval=0.02), daemon=True,
+        )
         thread.start()
         host = f"localhost:{server.server_port}"
         path = "/webhook?key=local-fake"

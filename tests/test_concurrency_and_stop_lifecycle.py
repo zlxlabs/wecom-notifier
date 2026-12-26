@@ -1,3 +1,4 @@
+import functools
 import json
 import linecache
 import sys
@@ -56,7 +57,7 @@ def test_concurrent_first_send_creates_one_worker_and_keeps_segments_together(
     notifier, target, registry, thread_attr = route
     sent = transport()
     ready = threading.Barrier(4, timeout=5)
-    constructing = threading.Barrier(4, timeout=2)
+    constructing = threading.Barrier(4, timeout=0.2)
     workers = []
     limiters = []
     worker_name = "WebhookManager" if isinstance(target, str) else "WeComWebhookPool"
@@ -85,6 +86,7 @@ def test_concurrent_first_send_creates_one_worker_and_keeps_segments_together(
 
     monkeypatch.setattr(notifier_module, worker_name, create_worker)
     monkeypatch.setattr(notifier_module, "RateLimiter", create_limiter)
+    monkeypatch.setattr(notifier_module, "Message", functools.partial(Message, segment_interval=0))
     try:
         with ThreadPoolExecutor(max_workers=4) as callers:
             results = list(callers.map(send, "abcd"))
@@ -125,7 +127,17 @@ def test_stop_drains_messages_already_enqueued(route, transport, use_context):
     assert sent == ["0", "1", "2", "3"]
 
 
-def test_stop_timeout_fails_inflight_and_queued_results(route, transport):
+def _shorten_drain_join(monkeypatch, thread):
+    real_join = thread.join
+
+    def join(timeout=None):
+        # Exercise real draining; these cases check the timeout outcome, not its duration.
+        real_join(timeout=0.5 if timeout == 5 else timeout)
+
+    monkeypatch.setattr(thread, "join", join)
+
+
+def test_stop_timeout_fails_inflight_and_queued_results(monkeypatch, route, transport):
     notifier, target, registry, thread_attr = route
     entered, release = threading.Event(), threading.Event()
 
@@ -139,8 +151,9 @@ def test_stop_timeout_fails_inflight_and_queued_results(route, transport):
         assert entered.wait(2)
         queued = notifier.send_text(target, "queued")
         assert not inflight.wait(0) and not queued.wait(0)
-        notifier.stop_all()
         thread = getattr(next(iter(registry.values())), thread_attr)
+        _shorten_drain_join(monkeypatch, thread)
+        notifier.stop_all()
         assert thread.is_alive()
         for result in (inflight, queued):
             assert result.wait(0) and result.error == STOP_TIMEOUT
@@ -157,7 +170,7 @@ def test_stop_timeout_fails_inflight_and_queued_results(route, transport):
 @pytest.mark.parametrize("mode", [
     "single", "pool", "pool-retry", "single-mention", "pool-mention", "pool-hook",
 ])
-def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
+def test_stop_timeout_blocks_later_posts_and_freezes_fields(monkeypatch, mode):
     entered, release = threading.Event(), threading.Event()
     sent = []
     mention = mode.endswith(("-mention", "-hook"))
@@ -179,7 +192,9 @@ def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
             self.wfile.write(b'{"errcode": 0}')
 
     with HTTPServer(("127.0.0.1", 0), Receiver) as server, notifier_module.WeComNotifier(max_retries=0) as notifier:
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread = threading.Thread(
+            target=functools.partial(server.serve_forever, poll_interval=0.02), daemon=True,
+        )
         server_thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/webhook"
@@ -192,6 +207,7 @@ def test_stop_timeout_blocks_later_posts_and_freezes_fields(mode):
             worker = next(iter(registry.values()))
             thread = worker.worker_thread if single else worker.scheduler_thread
             assert entered.wait(2) and not result.wait(0)
+            _shorten_drain_join(monkeypatch, thread)
             # 停机现在会强杀 HTTP 子进程；队列线程可能已经收尾，不以其存活证明超时。
             assert notifier.stop_all() == (False, STOP_TIMEOUT)
             assert result.wait(0) and result.error == STOP_TIMEOUT and not result.is_success()
@@ -249,7 +265,9 @@ def _post_hook_quota_sleep(thread):
 
 def _serve(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=functools.partial(server.serve_forever, poll_interval=0.02), daemon=True,
+    )
     thread.start()
     return server, thread
 
