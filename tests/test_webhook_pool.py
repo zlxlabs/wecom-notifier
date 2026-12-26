@@ -1,10 +1,13 @@
 """
 测试Webhook池功能
 """
+import functools
 import pytest
 import time
 from unittest.mock import patch
 from wecom_notifier import InvalidParameterError, WeComNotifier
+from wecom_notifier.platforms.wecom import notifier as wecom_notifier_module
+from wecom_notifier.platforms.wecom.models import Message
 from wecom_notifier.webhook_resource import WebhookResource
 from wecom_notifier.rate_limiter import RateLimiter
 
@@ -253,9 +256,14 @@ class TestWebhookPoolIntegration:
         assert set(targets[3:5]) == set(webhook_urls[1:])
 
     @patch('wecom_notifier.sender.Sender.send_text')
-    def test_pool_segment_distribution(self, mock_send):
+    def test_pool_segment_distribution(self, mock_send, monkeypatch):
         """测试分段在多webhook间分布"""
         mock_send.return_value = (True, None)
+        monkeypatch.setattr(
+            wecom_notifier_module,
+            "Message",
+            functools.partial(Message, segment_interval=0),
+        )
 
         webhook_urls = [
             "https://example.com/webhook1",
