@@ -11,7 +11,7 @@ from wecom_notifier.platforms.feishu.notifier import FeishuNotifier
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
-pytestmark = pytest.mark.usefixtures("inline_wecom_http")
+pytestmark = pytest.mark.usefixtures("inline_wecom_http", "fast_feishu_stop")
 
 
 class _Response:
