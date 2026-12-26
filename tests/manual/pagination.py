@@ -1,16 +1,17 @@
 """
 测试页码功能
 """
-import sys
 import io
+import os
+import sys
+from wecom_notifier import WeComNotifier
+
+WEBHOOK_URL = os.getenv("WECOM_TEST_WEBHOOK_URL", "").strip()
+if not WEBHOOK_URL:
+    raise SystemExit("请通过 WECOM_TEST_WEBHOOK_URL 配置专用企微测试群 webhook URL。")
 
 # 设置标准输出编码为UTF-8（Windows兼容）
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-
-from wecom_notifier import WeComNotifier
-
-# Webhook地址
-WEBHOOK_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=01ae2f25-ec29-4256-9fc1-22450f88add7"
 
 def test_single_segment():
     """测试单段内容（不应显示页码）"""

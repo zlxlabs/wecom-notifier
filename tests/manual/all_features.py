@@ -3,12 +3,14 @@
 
 测试所有核心功能，确保符合预期
 """
+import os
 import time
 from wecom_notifier import WeComNotifier
 
-# 测试用的两个Webhook地址
-WEBHOOK_1 = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=dd2cc41e-0388-4b04-9385-71efed5ea76c"
-WEBHOOK_2 = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=f1fa66dd-a1b0-4893-af75-5dab9d993182"
+WEBHOOK_URLS = [url.strip() for url in os.getenv("WECOM_TEST_WEBHOOK_URLS", "").split(",")]
+if len(WEBHOOK_URLS) != 2 or not all(WEBHOOK_URLS):
+    raise SystemExit("请通过 WECOM_TEST_WEBHOOK_URLS 配置两个英文逗号分隔的企微测试群 webhook URL。")
+WEBHOOK_1, WEBHOOK_2 = WEBHOOK_URLS
 
 
 def print_test_header(test_name):
@@ -423,11 +425,8 @@ def run_all_tests():
     print("\n" + "=" * 80)
     print("  企业微信通知器 - 完整功能测试")
     print("=" * 80)
-    print("\n测试Webhook地址:")
-    print(f"  Webhook 1: {WEBHOOK_1}")
-    print(f"  Webhook 2: {WEBHOOK_2}")
     print("\n提示：")
-    print("  - 请确保这两个webhook是有效的")
+    print("  - 请确认 WECOM_TEST_WEBHOOK_URLS 指向两个专用测试群 webhook")
     print("  - 测试过程中会发送多条消息，请注意查看企业微信")
     print("  - 某些测试会有延迟，请耐心等待")
     print("\n" + "=" * 80)
