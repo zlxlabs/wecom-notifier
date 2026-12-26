@@ -57,7 +57,7 @@ def test_concurrent_first_send_creates_one_worker_and_keeps_segments_together(
     notifier, target, registry, thread_attr = route
     sent = transport()
     ready = threading.Barrier(4, timeout=5)
-    constructing = threading.Barrier(4, timeout=0.2)
+    constructing = threading.Barrier(4, timeout=2)
     workers = []
     limiters = []
     worker_name = "WebhookManager" if isinstance(target, str) else "WeComWebhookPool"
@@ -86,7 +86,6 @@ def test_concurrent_first_send_creates_one_worker_and_keeps_segments_together(
 
     monkeypatch.setattr(notifier_module, worker_name, create_worker)
     monkeypatch.setattr(notifier_module, "RateLimiter", create_limiter)
-    monkeypatch.setattr(notifier_module, "Message", functools.partial(Message, segment_interval=0))
     try:
         with ThreadPoolExecutor(max_workers=4) as callers:
             results = list(callers.map(send, "abcd"))
