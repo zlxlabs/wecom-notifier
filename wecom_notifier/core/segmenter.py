@@ -20,7 +20,8 @@ from .constants import (
 # 默认最大字节数（可被平台覆盖）
 DEFAULT_MAX_BYTES = 3800
 _INLINE_LINK_PATTERN = re.compile(r"!?\[[^\]]+\]\([^)]+\)")
-_FENCE_OPEN_PATTERN = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n)?")
+_FENCE_LINE_END = r"(?:\r\n|\r|\n)?"
+_FENCE_OPEN_PATTERN = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)" + _FENCE_LINE_END)
 
 
 class MessageSegmentOversizeError(ValueError):
@@ -211,7 +212,7 @@ class MessageSegmenter:
             if fence and (fence[1][0] == "~" or "`" not in fence[2]):
                 marker = fence[1]
                 close_pattern = re.compile(
-                    rf" {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*(?:\r?\n)?"
+                    rf" {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*" + _FENCE_LINE_END
                 )
                 close_index = next((j for j in range(i + 1, len(lines))
                                     if close_pattern.fullmatch(lines[j])), None)
@@ -226,6 +227,8 @@ class MessageSegmenter:
                         current += whole
                     else:
                         boundary_newline = "\r\n" if opening.endswith("\r\n") else "\n"
+                        if opening.endswith("\r"):
+                            boundary_newline = "\r"
                         overhead = self._size(opening + boundary_newline + closing, measure)
                         inner_limit = limit - overhead
                         if inner_limit <= 0:

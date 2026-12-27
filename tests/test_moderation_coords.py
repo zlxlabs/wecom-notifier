@@ -98,6 +98,25 @@ def test_pinyin_reverse_merges_overlaps_and_masks_unchanged_spans(monkeypatch):
     assert unchanged == "[敏感词]"
     assert moderator.filter.detect(output) == []
     assert [message for message in logs if message.startswith("Reversed")] == [
-        "Reversed 3 sensitive span(s); replaced 5 unchanged span(s)",
-        "Reversed 0 sensitive span(s); replaced 1 unchanged span(s)",
+        "Reversed 3 sensitive span(s); replaced 5 fallback span(s)",
+        "Reversed 0 sensitive span(s); replaced 1 fallback span(s)",
+    ]
+
+
+def test_pinyin_reverse_masks_overlaps_when_any_original_hit_survives(monkeypatch):
+    words = ["ab", "b8964", "8964", "babc", "xyz"]
+    monkeypatch.setattr(SensitiveWordLoader, "load", lambda self: words)
+    moderator = ContentModerator({"strategy": "pinyin_reverse", "log_sensitive_messages": False})
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append(event.record["message"]))
+    try:
+        # b8964 joins ab and 8964 into one overlapping interval; ABaBC still contains ab after reversal.
+        output = moderator.moderate("AB8964 ABaBC xyz")
+    finally:
+        logger.remove(sink)
+    assert output == "[敏感词] [敏感词] zyx"
+    assert moderator.filter.detect(output) == []
+    assert [message for message in logs if message.startswith("Reversed")] == [
+        "Reversed 1 sensitive span(s); replaced 2 fallback span(s)",
     ]

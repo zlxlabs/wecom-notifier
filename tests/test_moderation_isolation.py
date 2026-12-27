@@ -1,3 +1,4 @@
+import errno
 import json
 import logging
 import os
@@ -245,8 +246,91 @@ def test_partial_download_preserves_complete_cache(tmp_path, word_sources, monke
     finally:
         logger.remove(sink)
     assert cache.read_bytes() == original
-    assert any(level == "WARNING" and URL_B in message for level, message in logs)
+    assert any(level == "WARNING" and URL_B.partition("?")[0] in message for level, message in logs)
+    assert all(URL_B not in message for _, message in logs)
     assert not any("Successfully loaded" in message for _, message in logs)
+
+
+@pytest.mark.parametrize("failure", ["empty", "503", "connection", "invalid-url"])
+def test_word_source_diagnostics_do_not_log_url_credentials(monkeypatch, tmp_path, failure):
+    url = "https://test-user:test-password@example.test:8443/words.txt?token=test-token#test-fragment"
+    expected_source = "https://example.test:8443/words.txt"
+    if failure == "invalid-url":
+        url = url.replace("example.test", "[invalid")
+        expected_source = "<invalid URL>"
+
+    def get(actual_url, *, timeout):
+        assert actual_url == url
+        if failure == "connection":
+            raise requests.ConnectionError(f"Failed to request {actual_url}")
+        if failure == "invalid-url":
+            raise requests.exceptions.InvalidURL(f"Failed to parse {actual_url}")
+        response = requests.Response()
+        response.url = actual_url
+        response.status_code = 503 if failure == "503" else 200
+        response._content = b"# no words\n"
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append((event.record["level"].name, event.record["message"])))
+    try:
+        assert SensitiveWordLoader({"cache_dir": str(tmp_path), "sensitive_word_urls": [url]}).load() == []
+    finally:
+        logger.remove(sink)
+    assert any(level == "WARNING" and expected_source in message for level, message in logs)
+    for secret in ("test-user", "test-password", "test-token", "test-fragment"):
+        assert all(secret not in message for _, message in logs)
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_cache_publish_failure_keeps_moderation_active_and_cleans_temp(tmp_path, word_sources, monkeypatch, stage):
+    config = {"cache_dir": str(tmp_path), "sensitive_word_urls": [URL_A], "log_sensitive_messages": False}
+    loader = SensitiveWordLoader(config)
+    assert loader.load() == ["word_a"]
+    cache = Path(loader.cache_file)
+    original = cache.read_bytes()
+    word_sources[URL_A] = "新词\n"
+    attempted = []
+
+    def fail_write(payload, stream, **kwargs):
+        temporary = Path(stream.name)
+        assert temporary.parent == cache.parent and temporary != cache
+        assert cache.read_bytes() == original
+        assert payload["words"] == ["新词"]
+        stream.write('{"words": [')
+        attempted.append(temporary)
+        raise OSError(errno.ENOSPC, "cache write failed")
+
+    def fail_replace(src, dst):
+        temporary = Path(src)
+        assert temporary.parent == cache.parent and Path(dst) == cache
+        assert cache.read_bytes() == original
+        assert json.loads(temporary.read_bytes().decode("utf-8"))["words"] == ["新词"]
+        attempted.append(temporary)
+        raise PermissionError(errno.EACCES, "cache replace failed")
+
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append((event.record["level"].name, event.record["message"])))
+    try:
+        with monkeypatch.context() as patch:
+            if stage == "write":
+                patch.setattr(json, "dump", fail_write)
+            else:
+                patch.setattr(os, "replace", fail_replace)
+            moderator = ContentModerator(config)
+    finally:
+        logger.remove(sink)
+
+    assert moderator.enabled
+    assert moderator.moderate("新词 word_a") == "[敏感词] word_a"
+    (temporary,) = attempted
+    assert not temporary.exists()
+    assert cache.read_bytes() == original
+    assert any(level == "WARNING" and "cache" in message and "using downloaded words" in message
+               for level, message in logs)
 
 
 def test_complete_download_publishes_cache_by_atomic_replace(tmp_path, word_sources, monkeypatch):

@@ -7,7 +7,7 @@
 3. PinyinReverseStrategy - 拼音/字母倒置
 """
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from ..logger import get_logger
 from .filter import SensitiveWordMatch
@@ -17,15 +17,16 @@ logger = get_logger()
 _DEFAULT_REPLACEMENT = "[敏感词]"
 
 
-def _merge_overlaps(matches: List[SensitiveWordMatch]) -> List[tuple]:
-    spans = sorted((match.start_pos, match.end_pos) for match in matches)
+def _merge_overlaps(matches: List[SensitiveWordMatch]) -> List[Tuple[int, int, Set[str]]]:
     merged = []
-    for start, end in spans:
+    for match in sorted(matches, key=lambda match: match.start_pos):
+        start, end = match.start_pos, match.end_pos
         if merged and start < merged[-1][1]:
-            previous_start, previous_end = merged[-1]
-            merged[-1] = (previous_start, max(previous_end, end))
+            previous_start, previous_end, words = merged[-1]
+            words.add(match.word)
+            merged[-1] = (previous_start, max(previous_end, end), words)
         else:
-            merged.append((start, end))
+            merged.append((start, end, {match.word}))
     return merged
 
 
@@ -101,7 +102,7 @@ class ReplaceStrategy(ModerationStrategy):
 
         parts = []
         cursor = 0
-        for start, end in _merge_overlaps(matches):
+        for start, end, _ in _merge_overlaps(matches):
             parts.extend((content[cursor:start], self.replacement))
             cursor = end
         parts.append(content[cursor:])
@@ -116,7 +117,7 @@ class PinyinReverseStrategy(ModerationStrategy):
 
     - 中文：提取拼音首字母倒置
     - 英文：整个单词字母倒置
-    - 倒置后不变（忽略大小写）：替换为[敏感词]
+    - 倒置后不变或仍包含任意原命中词（忽略大小写）：替换为[敏感词]
     """
 
     def apply(self, content: str, matches: List[SensitiveWordMatch]) -> Optional[str]:
@@ -135,10 +136,11 @@ class PinyinReverseStrategy(ModerationStrategy):
 
         parts = []
         cursor = reversed_count = replaced_count = 0
-        for start, end in _merge_overlaps(matches):
+        for start, end, words in _merge_overlaps(matches):
             original_word = content[start:end]
             updated = self._reverse_word(original_word)
-            if updated.casefold() == original_word.casefold():
+            folded = updated.casefold()
+            if folded == original_word.casefold() or any(word.casefold() in folded for word in words):
                 updated = _DEFAULT_REPLACEMENT
                 replaced_count += 1
             else:
@@ -147,7 +149,7 @@ class PinyinReverseStrategy(ModerationStrategy):
             cursor = end
         parts.append(content[cursor:])
 
-        logger.info(f"Reversed {reversed_count} sensitive span(s); replaced {replaced_count} unchanged span(s)")
+        logger.info(f"Reversed {reversed_count} sensitive span(s); replaced {replaced_count} fallback span(s)")
         return "".join(parts)
 
     def _reverse_word(self, word: str) -> str:

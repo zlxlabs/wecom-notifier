@@ -10,9 +10,23 @@ import tempfile
 from datetime import datetime
 from email.message import Message
 from typing import List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
+
 import requests
 
 from ..logger import get_logger
+
+
+def _source_url_for_log(url: str) -> str:
+    """定位词表来源而不暴露 userinfo、查询参数或片段。"""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme in ("http", "https") and parts.hostname:
+            host = parts.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    except ValueError:
+        pass  # 无法解析时也不能把原始 URL 写到日志中。
+    return "<invalid URL>"
 
 
 class SensitiveWordLoader:
@@ -50,7 +64,13 @@ class SensitiveWordLoader:
 
         words, complete = self._fetch_from_urls()
         if complete:
-            self._save_cache(words)
+            try:
+                self._save_cache(words)
+            except OSError as error:
+                self.logger.warning(
+                    f"Failed to update sensitive word cache ({type(error).__name__}, errno={error.errno}); "
+                    "using downloaded words"
+                )
             self.logger.info(f"Successfully loaded {len(words)} sensitive words from URLs")
             return words
 
@@ -79,11 +99,13 @@ class SensitiveWordLoader:
                     content = content[1:]
                 words = self._parse_content(content)
             except (requests.RequestException, UnicodeError, LookupError) as error:
-                self.logger.warning(f"Sensitive word source {url} failed: {error}")
+                # 请求异常正文可能再次带上未脱敏的 URL，只记录异常类型。
+                self.logger.warning(f"Sensitive word source {_source_url_for_log(url)} failed "
+                                    f"({type(error).__name__})")
                 complete = False
                 continue
             if not words:
-                self.logger.warning(f"Sensitive word source {url} returned no words")
+                self.logger.warning(f"Sensitive word source {_source_url_for_log(url)} returned no words")
                 complete = False
             all_words.update(words)
         return sorted(all_words), complete

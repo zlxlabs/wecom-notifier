@@ -43,9 +43,10 @@ def test_false_opening_fence_is_only_emitted_once(inline):
     assert_numbered_pages(pages, 80, original)
 
 
-def test_fences_pair_using_indent_marker_length_and_crlf():
-    opening, closing = "   ````text\r\n", "  `````\t \r\n"
-    body = "    ````\r\n```\r\n~~~~\r\n```` not a closer\r\n" + "code " * 40 + "\r\n"
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+def test_fences_pair_using_indent_marker_length_and_line_ending(newline):
+    opening, closing = "   ````text" + newline, "  `````\t " + newline
+    body = newline.join(["    ````", "```", "~~~~", "```` not a closer", "code " * 40, ""])
     pages = segment_markdown_with_deadline(opening + body + closing, 96)
     recovered = []
     assert len(pages) > 1
@@ -53,8 +54,8 @@ def test_fences_pair_using_indent_marker_length_and_crlf():
         head = f"(Page {index}/{len(pages)})\n" + opening
         assert len(page["content"].encode("utf-8")) <= 96
         assert page["content"].startswith(head)
-        assert page["content"].endswith("\r\n" + closing)
-        recovered.append(page["content"][len(head):-len("\r\n" + closing)])
+        assert page["content"].endswith(newline + closing)
+        recovered.append(page["content"][len(head):-len(newline + closing)])
     assert "".join(recovered) == body
 
 
