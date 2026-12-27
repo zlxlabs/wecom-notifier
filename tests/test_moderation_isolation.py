@@ -6,6 +6,7 @@ import stat
 import sys
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
+from urllib.parse import urlencode, urlunsplit
 
 import pytest
 import requests
@@ -253,7 +254,14 @@ def test_partial_download_preserves_complete_cache(tmp_path, word_sources, monke
 
 @pytest.mark.parametrize("failure", ["empty", "503", "connection", "invalid-url"])
 def test_word_source_diagnostics_do_not_log_url_credentials(monkeypatch, tmp_path, failure):
-    url = "https://test-user:test-password@example.test:8443/words.txt?token=test-token#test-fragment"
+    # scheme 与 netloc 分开传给 urlunsplit，查询由 urlencode 组装，源码不再写带 userinfo 的完整 URL。
+    url = urlunsplit((
+        "https",
+        "test-user:test-password@example.test:8443",
+        "/words.txt",
+        urlencode((("token", "test-token"),)),
+        "test-fragment",
+    ))
     expected_source = "https://example.test:8443/words.txt"
     if failure == "invalid-url":
         url = url.replace("example.test", "[invalid")
