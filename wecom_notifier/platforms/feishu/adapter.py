@@ -4,7 +4,8 @@
 实现 SenderProtocol 和 MessageConverterProtocol，
 将飞书原生发送器包装为符合协议的实现。
 """
-from typing import Any, Optional, Tuple, List, TYPE_CHECKING
+from html import escape
+from typing import Any, Optional, Tuple, TYPE_CHECKING
 
 from .constants import (
     MSG_TYPE_TEXT,
@@ -147,7 +148,7 @@ class FeishuMessageConverter:
                 if "<at user_id=\"all\">" not in " ".join(at_tags):
                     at_tags.append("<at user_id=\"all\">所有人</at>")
             else:
-                at_tags.append(f"<at user_id=\"{user_id}\"></at>")
+                at_tags.append(f'<at user_id="{escape(str(user_id), quote=True)}"></at>')
 
         if at_tags:
             return " ".join(at_tags) + " " + content

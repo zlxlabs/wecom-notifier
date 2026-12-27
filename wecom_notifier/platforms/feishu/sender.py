@@ -9,7 +9,9 @@
 import base64
 import hashlib
 import hmac
+import threading
 import time
+from contextlib import contextmanager
 from typing import Dict, Any, Tuple, Optional
 
 import requests
@@ -79,6 +81,17 @@ class FeishuSender:
         self.retry_config = retry_config or FeishuRetryConfig()
         self.timeout = timeout
         self.secret = secret
+        self._delivery = threading.local()
+
+    @contextmanager
+    def _delivery_scope(self, stop_flag, result, rate_limiter):
+        """单个 worker 的停机上下文；共享 sender 不串用其他 webhook 的状态。"""
+        previous = getattr(self._delivery, "state", (None, None, None))
+        self._delivery.state = (stop_flag, result, rate_limiter)
+        try:
+            yield
+        finally:
+            self._delivery.state = previous
 
     def _gen_sign(self, timestamp: int) -> str:
         """
@@ -156,14 +169,15 @@ class FeishuSender:
             },
         }
 
+    def _signed_payload(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.secret:
+            return data
+        timestamp = int(time.time())
+        return {**data, "timestamp": str(timestamp), "sign": self._gen_sign(timestamp)}
+
     def _prepared_body_size(self, webhook_url: str, data: Dict[str, Any]) -> int:
-        signed_data = dict(data)
-        if self.secret:
-            timestamp = int(time.time())
-            signed_data["timestamp"] = str(timestamp)
-            signed_data["sign"] = self._gen_sign(timestamp)
         prepared = requests.Request(
-            "POST", webhook_url, json=signed_data,
+            "POST", webhook_url, json=self._signed_payload(data),
             headers={"Content-Type": "application/json"},
         ).prepare()
         return len(prepared.body)
@@ -226,12 +240,8 @@ class FeishuSender:
         Returns:
             Tuple[bool, Optional[str]]: (是否成功, 错误信息)
         """
-        # 如果配置了签名，添加签名信息
-        if self.secret:
-            timestamp = int(time.time())
-            data["timestamp"] = str(timestamp)
-            data["sign"] = self._gen_sign(timestamp)
-
+        stop_flag, delivery_result, rate_limiter = getattr(self._delivery, "state", (None, None, None))
+        wait_before_retry = stop_flag.wait if stop_flag is not None else time.sleep
         network_retry_count = 0
         rate_limit_retry_count = 0
         last_error = None
@@ -247,9 +257,14 @@ class FeishuSender:
                     f"webhook_id={webhook_identity(webhook_url)} ({attempt_desc})"
                 )
 
+                signed_data = self._signed_payload(data)
+                if delivery_result is not None and (delivery_result.wait(0) or (
+                    (network_retry_count or rate_limit_retry_count) and stop_flag.is_set()
+                )):
+                    return False, "Feishu delivery stopped"
                 response = requests.post(
                     webhook_url,
-                    json=data,
+                    json=signed_data,
                     timeout=self.timeout,
                     headers={"Content-Type": "application/json"}
                 )
@@ -283,13 +298,16 @@ class FeishuSender:
                         f"webhook_id={webhook_identity(webhook_url)}"
                     )
 
+                    if rate_limiter is not None:
+                        rate_limiter.mark_server_rate_limited()
                     if rate_limit_retry_count < RATE_LIMIT_MAX_RETRIES:
                         rate_limit_retry_count += 1
                         self.logger.warning(
                             f"Waiting {RATE_LIMIT_WAIT_TIME}s before retry "
                             f"(rate_limit_retry {rate_limit_retry_count}/{RATE_LIMIT_MAX_RETRIES})"
                         )
-                        time.sleep(RATE_LIMIT_WAIT_TIME)
+                        if wait_before_retry(RATE_LIMIT_WAIT_TIME):
+                            return False, str(error)
                         network_retry_count = 0
                         continue
                     else:
@@ -367,7 +385,8 @@ class FeishuSender:
                         f"Network error, retrying in {delay}s "
                         f"(network_retry {network_retry_count}/{self.retry_config.max_retries})"
                     )
-                    time.sleep(delay)
+                    if wait_before_retry(delay):
+                        return False, str(last_error)
                     continue
                 else:
                     self.logger.error(
