@@ -425,7 +425,10 @@ def test_consumer_smoke_checks_real_child_posts_and_business_codes(monkeypatch, 
                 else:
                     with pytest.raises(SystemExit, match=rf"^PYPI-SMOKE-FAILED: {failure}$") as error:
                         verify(*args)
-                    assert error.value.code != 0
+                    exit_code = error.value.code
+                    # ExceptionInfo 的 traceback 会让已停机的 notifier 随测试帧滞留到后续 GC。
+                    del error
+                    assert exit_code != 0
         finally:
             server.shutdown()
             thread.join()
