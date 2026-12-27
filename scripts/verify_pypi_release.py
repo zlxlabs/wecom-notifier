@@ -1,8 +1,9 @@
-"""Check that PyPI has published the exact distributions built by this workflow."""
+"""Verify published PyPI files or smoke-test an installed release."""
 
 import argparse
 import hashlib
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -148,9 +149,63 @@ def verify_release(
     raise SystemExit(f"PyPI verification timed out after {timeout}s; last observation: {last_observation}")
 
 
+def verify_notifications(notifier, base_url, posts):
+    content = "PyPI consumer check"
+    expected = {"msgtype": "text", "text": {"content": content}}
+    for path, expect_success in (("/ok", True), ("/rejected", False)):
+        posts.clear()
+        result = notifier.send_text(base_url + path, content, async_send=False)
+        if posts != [expected]:
+            raise SystemExit(f"PYPI-SMOKE-FAILED: {path} expected one POST with the exact text payload")
+        if result.is_success() != expect_success:
+            raise SystemExit(f"PYPI-SMOKE-FAILED: {path} expected is_success()={expect_success}")
+
+
+def verify_consumer(version):
+    import sysconfig
+    from importlib.metadata import version as distribution_version
+
+    import wecom_notifier
+    from wecom_notifier import WeComNotifier
+
+    installed = Path(wecom_notifier.__file__).resolve()
+    site_packages = Path(sysconfig.get_paths()["purelib"]).resolve()
+    if distribution_version("wecom-notifier") != version or wecom_notifier.__version__ != version:
+        raise SystemExit("PYPI-SMOKE-FAILED: installed distribution or module version does not match")
+    if site_packages not in installed.parents:
+        raise SystemExit("PYPI-SMOKE-FAILED: module was not imported from the isolated site-packages")
+
+    posts = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            response = json.dumps({"errcode": 0 if self.path == "/ok" else 40058}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(response)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with WeComNotifier(max_retries=0, retry_delay=0) as notifier:
+                verify_notifications(notifier, f"http://127.0.0.1:{server.server_port}", posts)
+        finally:
+            server.shutdown()
+            thread.join()
+    print(f"Installed {version} from {installed.parent}; loopback consumer succeeded")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
-    parser.add_argument("directory", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("directory", type=Path, nargs="?")
+    mode.add_argument("--consumer", action="store_true")
     args = parser.parse_args()
-    verify_release(args.version, args.directory)
+    if args.consumer:
+        verify_consumer(args.version)
+    else:
+        verify_release(args.version, args.directory)

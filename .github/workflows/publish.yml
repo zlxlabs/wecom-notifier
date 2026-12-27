@@ -91,6 +91,18 @@ jobs:
             "$output/wecom_notifier-${RELEASE_VERSION}-py3-none-any.whl" \
             "$output/wecom_notifier-${RELEASE_VERSION}.tar.gz"
 
+      - name: Verify the built wheel as an installed consumer
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python -m venv "$RUNNER_TEMP/wecom-notifier-consumer"
+          consumer="$RUNNER_TEMP/wecom-notifier-consumer/bin/python"
+          "$consumer" -m pip install --disable-pip-version-check \
+            "$RUNNER_TEMP/wecom-notifier-dist/wecom_notifier-${RELEASE_VERSION}-py3-none-any.whl"
+          cd "$RUNNER_TEMP"
+          env -u PYTHONPATH NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+            "$consumer" "$GITHUB_WORKSPACE/scripts/verify_pypi_release.py" "$RELEASE_VERSION" --consumer
+
       - name: Upload the verified distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -189,36 +201,9 @@ jobs:
             --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
             --only-binary=:all: "wecom-notifier==$RELEASE_VERSION"
 
-      - name: Verify installed consumer import and mocked notification
+      - name: Verify the published wheel as an installed consumer
         run: |
           cd "$RUNNER_TEMP"
-          env -u PYTHONPATH "$RUNNER_TEMP/wecom-notifier-consumer/bin/python" - <<'PY'
-          import importlib.metadata
-          import sysconfig
-          from pathlib import Path
-          from unittest.mock import Mock, patch
-
-          import wecom_notifier
-          from wecom_notifier import WeComNotifier
-
-          version = __import__("os").environ["RELEASE_VERSION"]
-          installed = Path(wecom_notifier.__file__).resolve()
-          site_packages = Path(sysconfig.get_paths()["purelib"]).resolve()
-          if importlib.metadata.version("wecom-notifier") != version or wecom_notifier.__version__ != version:
-              raise SystemExit("installed distribution or module version does not match the requested release")
-          try:
-              installed.relative_to(site_packages)
-          except ValueError:
-              raise SystemExit("imported module is not from the isolated environment site-packages")
-
-          response = Mock()
-          response.json.return_value = {"errcode": 0, "errmsg": "ok"}
-          notifier = WeComNotifier(max_retries=0, retry_delay=0)
-          with patch("wecom_notifier.platforms.wecom.sender.requests.post", return_value=response) as post:
-              result = notifier.send_text("https://example.invalid/mock", "PyPI consumer check", async_send=False)
-          if result.success is not True or post.call_count != 1:
-              raise SystemExit("mocked public consumer call failed")
-          if post.call_args.kwargs["json"] != {"msgtype": "text", "text": {"content": "PyPI consumer check"}}:
-              raise SystemExit("consumer request payload differs from the expected public API")
-          print(f"Installed {version} from {installed.parent}; mocked consumer succeeded")
-          PY
+          env -u PYTHONPATH NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+            "$RUNNER_TEMP/wecom-notifier-consumer/bin/python" \
+            "$GITHUB_WORKSPACE/scripts/verify_pypi_release.py" "$RELEASE_VERSION" --consumer
