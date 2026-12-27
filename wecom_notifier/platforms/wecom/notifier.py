@@ -106,16 +106,11 @@ class WeComNotifier:
             if not moderation_config:
                 self.logger.warning("Content moderation enabled but no config provided, using defaults")
                 moderation_config = {}
-            try:
-                from wecom_notifier.core.moderation import ContentModerator
-                self.content_moderator = ContentModerator(moderation_config)
-                if self.content_moderator.enabled:
-                    self.logger.info("Content moderation enabled")
-                else:
-                    self.logger.warning("Content moderation initialized but disabled due to missing sensitive words")
-            except Exception as e:
-                self.logger.error(f"Failed to initialize content moderator: {e}")
-                self.content_moderator = None
+            # MODERATION-CONFIG-FAILFAST：显式开启时，配置错误不能静默关闭审核。
+            from wecom_notifier.core.moderation import ContentModerator
+            self.content_moderator = ContentModerator(moderation_config)
+            if self.content_moderator.enabled:
+                self.logger.info("Content moderation enabled")
 
         self.logger.info("WeComNotifier initialized")
 

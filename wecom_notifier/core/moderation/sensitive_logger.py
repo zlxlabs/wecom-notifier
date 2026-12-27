@@ -10,10 +10,25 @@ import threading
 from datetime import datetime
 from hashlib import sha256
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import List
 
 
 _logger_init_lock = threading.Lock()
+
+
+class _PrivateRotatingFileHandler(RotatingFileHandler):
+    def _open(self):
+        # 首开和轮转共用此入口；创建时即为私有，不留 chmod 前的可读窗口。
+        stream = open(self.baseFilename, self.mode, encoding=self.encoding,
+                      opener=lambda path, flags: os.open(path, flags, 0o600))
+        if os.name == "posix":
+            try:
+                os.fchmod(stream.fileno(), 0o600)
+            except OSError:
+                stream.close()
+                raise
+        return stream
 
 
 class SensitiveMessageLogger:
@@ -60,18 +75,21 @@ class SensitiveMessageLogger:
                             return
                     self.logger.removeHandler(handler)
 
-            os.makedirs(os.path.dirname(canonical_path), exist_ok=True)
-            handler = RotatingFileHandler(
+            log_dir = Path(canonical_path).parent
+            for directory in reversed((log_dir, *log_dir.parents)):
+                try:
+                    directory.mkdir(mode=0o700)
+                except FileExistsError:
+                    if not directory.is_dir():
+                        raise
+                else:
+                    if os.name == "posix":
+                        directory.chmod(0o700)
+            handler = _PrivateRotatingFileHandler(
                 canonical_path, maxBytes=max_bytes, backupCount=backup_count, encoding='utf-8'
             )
             handler.setFormatter(logging.Formatter('%(message)s'))
             self.logger.addHandler(handler)
-
-            # 设置文件权限（仅所有者可读写）
-            try:
-                os.chmod(canonical_path, 0o600)
-            except Exception:
-                pass  # Windows可能不支持，忽略
 
     def log_sensitive_message(
         self,

@@ -6,8 +6,10 @@
 import hashlib
 import json
 import os
+import tempfile
 from datetime import datetime
-from typing import List, Optional
+from email.message import Message
+from typing import List, Optional, Tuple
 import requests
 
 from ..logger import get_logger
@@ -39,63 +41,52 @@ class SensitiveWordLoader:
         """
         加载敏感词列表
 
-        策略：
-        1. 尝试从URL加载
-        2. 如果成功且非空，更新缓存并返回
-        3. 如果失败，尝试使用缓存
-        4. 如果缓存也没有，返回空列表
+        只有所有 URL 均返回非空词表时才更新缓存；否则合并本次可用词与旧缓存。
 
         Returns:
             List[str]: 敏感词列表（去重、去空）
         """
         self.logger.info(f"Loading sensitive words from {len(self.urls)} URLs")
 
-        # 1. 尝试从URL加载
-        words = self._fetch_from_urls()
-
-        if words:
-            # 成功加载，更新缓存
-            self.logger.info(f"Successfully loaded {len(words)} sensitive words from URLs")
+        words, complete = self._fetch_from_urls()
+        if complete:
             self._save_cache(words)
+            self.logger.info(f"Successfully loaded {len(words)} sensitive words from URLs")
             return words
-        else:
-            # 加载失败，尝试使用缓存
-            self.logger.warning("Failed to load from URLs, trying to use cache")
-            cached_words = self._load_cache()
-            if cached_words:
-                self.logger.info(f"Using cached sensitive words: {len(cached_words)} words")
-                return cached_words
-            else:
-                self.logger.error("No cache available, content moderation will be disabled")
-                return []
 
-    def _fetch_from_urls(self) -> List[str]:
-        """
-        从URL列表加载敏感词
+        cached_words = self._load_cache() or []
+        available = sorted(set(words).union(cached_words))
+        if not available:
+            self.logger.error("No sensitive words from URLs or cache; content moderation will be disabled")
+        elif cached_words:
+            self.logger.info(f"Using {len(cached_words)} cached sensitive words alongside available downloads")
+        return available
 
-        Returns:
-            List[str]: 敏感词列表（合并去重）
-        """
+    def _fetch_from_urls(self) -> Tuple[List[str], bool]:
+        """返回去重词表，以及所有已配置来源是否均可用。"""
         all_words = set()
-
+        complete = bool(self.urls)
         for url in self.urls:
             try:
-                self.logger.debug(f"Fetching sensitive words from: {url}")
                 response = requests.get(url, timeout=self.timeout)
                 response.raise_for_status()
-
-                # 解析文本内容
-                content = response.text
+                # 不使用 requests 为 text/plain 推断的 ISO-8859-1。
+                headers = Message()
+                headers["Content-Type"] = response.headers.get("Content-Type", "")
+                charset = headers.get_content_charset() or "utf-8-sig"
+                content = response.content.decode(charset)
+                if content.startswith("\ufeff"):
+                    content = content[1:]
                 words = self._parse_content(content)
-                all_words.update(words)
-                self.logger.debug(f"Loaded {len(words)} words from {url}")
-
-            except requests.RequestException as e:
-                self.logger.error(f"Failed to fetch from {url}: {e}")
-            except Exception as e:
-                self.logger.error(f"Error processing {url}: {e}")
-
-        return list(all_words)
+            except (requests.RequestException, UnicodeError, LookupError) as error:
+                self.logger.warning(f"Sensitive word source {url} failed: {error}")
+                complete = False
+                continue
+            if not words:
+                self.logger.warning(f"Sensitive word source {url} returned no words")
+                complete = False
+            all_words.update(words)
+        return sorted(all_words), complete
 
     def _parse_content(self, content: str) -> List[str]:
         """
@@ -123,31 +114,25 @@ class SensitiveWordLoader:
         return words
 
     def _save_cache(self, words: List[str]):
-        """
-        保存敏感词到缓存文件
-
-        Args:
-            words: 敏感词列表
-        """
+        """仅发布已完整写入并关闭的同目录临时文件。"""
+        os.makedirs(self.cache_dir, exist_ok=True)
+        cache_data = {
+            "version": "1.0",
+            "last_update": datetime.now().isoformat(),
+            "source_urls": self.urls,
+            "word_count": len(words),
+            "words": words
+        }
+        temporary = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.cache_dir, delete=False
+        )
         try:
-            # 确保缓存目录存在
-            os.makedirs(self.cache_dir, exist_ok=True)
-
-            cache_data = {
-                "version": "1.0",
-                "last_update": datetime.now().isoformat(),
-                "source_urls": self.urls,
-                "word_count": len(words),
-                "words": words
-            }
-
-            with open(self.cache_file, 'w', encoding='utf-8') as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
-
-            self.logger.debug(f"Saved {len(words)} words to cache: {self.cache_file}")
-
-        except Exception as e:
-            self.logger.error(f"Failed to save cache: {e}")
+            with temporary:
+                json.dump(cache_data, temporary, ensure_ascii=False, indent=2)
+            os.replace(temporary.name, self.cache_file)
+        finally:
+            if os.path.exists(temporary.name):
+                os.unlink(temporary.name)
 
     def _load_cache(self) -> Optional[List[str]]:
         """

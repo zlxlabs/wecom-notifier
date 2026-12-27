@@ -14,6 +14,19 @@ from .filter import SensitiveWordMatch
 
 # 模块级别的 logger
 logger = get_logger()
+_DEFAULT_REPLACEMENT = "[敏感词]"
+
+
+def _merge_overlaps(matches: List[SensitiveWordMatch]) -> List[tuple]:
+    spans = sorted((match.start_pos, match.end_pos) for match in matches)
+    merged = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 class ModerationStrategy(ABC):
@@ -65,7 +78,7 @@ class ReplaceStrategy(ModerationStrategy):
     将敏感词替换为固定字符串 [敏感词]
     """
 
-    def __init__(self, replacement: str = "[敏感词]"):
+    def __init__(self, replacement: str = _DEFAULT_REPLACEMENT):
         """
         Args:
             replacement: 替换字符串（默认"[敏感词]"）
@@ -86,18 +99,9 @@ class ReplaceStrategy(ModerationStrategy):
         if not matches:
             return content
 
-        spans = sorted((match.start_pos, match.end_pos) for match in matches)
-        merged = []
-        for start, end in spans:
-            if merged and start < merged[-1][1]:
-                previous_start, previous_end = merged[-1]
-                merged[-1] = (previous_start, max(previous_end, end))
-            else:
-                merged.append((start, end))
-
         parts = []
         cursor = 0
-        for start, end in merged:
+        for start, end in _merge_overlaps(matches):
             parts.extend((content[cursor:start], self.replacement))
             cursor = end
         parts.append(content[cursor:])
@@ -112,7 +116,7 @@ class PinyinReverseStrategy(ModerationStrategy):
 
     - 中文：提取拼音首字母倒置
     - 英文：整个单词字母倒置
-    - 数字/特殊字符：保持原样
+    - 倒置后不变（忽略大小写）：替换为[敏感词]
     """
 
     def apply(self, content: str, matches: List[SensitiveWordMatch]) -> Optional[str]:
@@ -129,22 +133,22 @@ class PinyinReverseStrategy(ModerationStrategy):
         if not matches:
             return content
 
-        # 按位置从后往前排序，避免替换时位置偏移
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
+        parts = []
+        cursor = reversed_count = replaced_count = 0
+        for start, end in _merge_overlaps(matches):
+            original_word = content[start:end]
+            updated = self._reverse_word(original_word)
+            if updated.casefold() == original_word.casefold():
+                updated = _DEFAULT_REPLACEMENT
+                replaced_count += 1
+            else:
+                reversed_count += 1
+            parts.extend((content[cursor:start], updated))
+            cursor = end
+        parts.append(content[cursor:])
 
-        result = content
-        for match in sorted_matches:
-            original_word = content[match.start_pos:match.end_pos]
-            reversed_word = self._reverse_word(original_word)
-
-            result = (
-                result[:match.start_pos] +
-                reversed_word +
-                result[match.end_pos:]
-            )
-
-        logger.info(f"Reversed {len(matches)} sensitive word(s)")
-        return result
+        logger.info(f"Reversed {reversed_count} sensitive span(s); replaced {replaced_count} unchanged span(s)")
+        return "".join(parts)
 
     def _reverse_word(self, word: str) -> str:
         """
@@ -262,7 +266,7 @@ def create_strategy(strategy_name: str, **kwargs) -> ModerationStrategy:
     if strategy_name == "block":
         return BlockStrategy()
     elif strategy_name == "replace":
-        replacement = kwargs.get("replacement", "[敏感词]")
+        replacement = kwargs.get("replacement", _DEFAULT_REPLACEMENT)
         return ReplaceStrategy(replacement)
     elif strategy_name == "pinyin_reverse":
         return PinyinReverseStrategy()
