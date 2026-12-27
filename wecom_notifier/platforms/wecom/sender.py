@@ -94,16 +94,20 @@ class _HTTPWorker:
             if should_abort is not None and should_abort():
                 return None, None, "aborted"
             remaining = deadline - time.monotonic()
+            if result.done():
+                return result.result()
             if remaining <= 0:
                 raise requests.Timeout()
             # 有停机谓词时，不能等到 HTTP 截止时间才发现发送已被取消。
             try:
-                reply = result.result(timeout=remaining if should_abort is None else min(0.05, remaining))
+                return result.result(timeout=remaining if should_abort is None else min(0.05, remaining))
             except FutureTimeout:
                 continue
-            if time.monotonic() >= deadline:
-                raise requests.Timeout()
-            return reply
+
+    def is_alive(self):
+        """交换空闲进程前检查实际的子进程，而不是监控线程。"""
+        with self._lock:
+            return not self.closed and self._process is not None and self._process.poll() is None
 
     def close(self):
         with self._lock:
@@ -230,33 +234,47 @@ class Sender:
     def _post_once(self, url, data):
         timeout = self.timeout
         deadline = time.monotonic() + timeout
-        with self._http_lock:
-            if self._closed:
-                return None, None, "aborted"
-            idle, self._idle_worker = self._idle_worker, None
-            # 只缓存一个空闲进程；并发发送不等待卡在 DNS 的其它请求。
-            if idle is None:
-                worker = _HTTPWorker()
-            else:
-                worker, cleanup = idle
-                cleanup.detach()
-            self._workers[worker] = threading.current_thread()
-        reusable = False
-        try:
-            check = self._should_abort if getattr(self._abort_local, "should_abort", None) is not None else None
-            reply = worker.exchange(deadline, check, url, data, timeout)
-            reusable = reply[2] != "aborted"
-            return reply
-        finally:
+        check = self._should_abort if getattr(self._abort_local, "should_abort", None) is not None else None
+        allow_reuse = True
+        while True:
             with self._http_lock:
-                if reusable and not self._closed and not worker.closed and self._idle_worker is None:
-                    self._idle_worker = (worker, weakref.finalize(self, worker.close_and_join))
-                    self._workers[worker] = None  # 空闲进程不再属于上一个队列。
-                    worker = None
-            if worker is not None:
-                worker.close_and_join()
+                if self._closed:
+                    return None, None, "aborted"
+                idle = None
+                if allow_reuse:
+                    idle, self._idle_worker = self._idle_worker, None
+                # 只缓存一个空闲进程；并发发送不等待卡在 DNS 的其它请求。
+                if idle is None:
+                    worker = _HTTPWorker()
+                else:
+                    worker, cleanup = idle
+                    cleanup.detach()
+                self._workers[worker] = threading.current_thread()
+            reusable = False
+            try:
+                if idle is not None and not worker.is_alive():
+                    reason = "exited"
+                else:
+                    reply = worker.exchange(deadline, check, url, data, timeout)
+                    reusable = reply[2] != "aborted"
+                    return reply
+            except (EOFError, BrokenPipeError) as error:
+                if idle is None:
+                    raise
+                reason = type(error).__name__
+            finally:
                 with self._http_lock:
-                    self._workers.pop(worker, None)
+                    if reusable and not self._closed and not worker.closed and self._idle_worker is None:
+                        self._idle_worker = (worker, weakref.finalize(self, worker.close_and_join))
+                        self._workers[worker] = None  # 空闲进程不再属于上一个队列。
+                        worker = None
+                if worker is not None:
+                    worker.close_and_join()
+                    with self._http_lock:
+                        self._workers.pop(worker, None)
+            # 只有旧进程允许恢复；新进程即使也失败，仍按原错误返回。
+            allow_reuse = False
+            self.logger.warning(f"WORKER-REUSE-RECOVER ({reason}) for webhook_id={webhook_identity(url)}")
 
     def _unexpected_error(self, error_type, webhook_url):
         error = WeComError(f"Unexpected error ({error_type})")

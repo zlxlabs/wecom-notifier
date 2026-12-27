@@ -30,8 +30,8 @@ class Message:
         self.content = content
         self.msg_type = msg_type
         self.mention_all = mention_all
-        self.mentioned_list = mentioned_list or []
-        self.mentioned_mobile_list = mentioned_mobile_list or []
+        self.mentioned_list = list(mentioned_list) if mentioned_list is not None else []
+        self.mentioned_mobile_list = list(mentioned_mobile_list) if mentioned_mobile_list is not None else []
         self.segment_interval = segment_interval
         self.extra_params = kwargs
 
