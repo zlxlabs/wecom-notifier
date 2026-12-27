@@ -5,8 +5,11 @@ import base64
 import hashlib
 import json
 import os
+import re
+import site
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -17,6 +20,7 @@ from types import SimpleNamespace
 from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
+import wecom_notifier
 from wecom_notifier.core.logger import get_logger
 from wecom_notifier.core.webhook_identity import webhook_identity
 from .exceptions import (
@@ -53,6 +57,43 @@ def _http_environment():
             if value is not None:
                 snapshot[name] = value
     return snapshot
+
+
+def _worker_environment():
+    """源码树可能只通过父进程的 sys.path 可见；默认安装目录则不要压过标准库。"""
+    env = os.environ.copy()
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(wecom_notifier.__file__)))
+    normalized = os.path.normcase(os.path.realpath(parent))
+    if any(
+        os.path.normcase(os.path.realpath(path)) == normalized
+        for path in [*site.getsitepackages(), site.getusersitepackages()]
+    ):
+        return env
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = parent + os.pathsep + existing if existing else parent
+    return env
+
+
+def _worker_stderr_last_line(stderr_file):
+    """只诊断最后一个完整的非空行；任意异常消息都可能含有 webhook。"""
+    if stderr_file is None:
+        return ""
+    try:
+        size = stderr_file.seek(0, os.SEEK_END)
+        start = max(0, size - 4096)
+        stderr_file.seek(start)
+        tail = stderr_file.read(4096)
+    except OSError:
+        return "<stderr read failed>"
+    if start:
+        _, _, tail = tail.partition(b"\n")  # 丢弃可能被截断的首行。
+    line = tail.rstrip().rsplit(b"\n", 1)[-1].strip().decode("utf-8", "replace")
+    if re.fullmatch(r"(?:ModuleNotFoundError|ImportError): No module named '[\w.]+'", line):
+        return line
+    kind, _, _ = line.partition(":")
+    if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", kind):
+        return kind
+    return "<stderr detail omitted>" if line else ""
 
 
 def _post(post, url, data, timeout):
@@ -130,10 +171,17 @@ class _HTTPWorker:
             return
         result = job[0]
         stdin_broken_pipe = False
+        stderr_file = None
         try:
+            try:
+                stderr_file = tempfile.TemporaryFile()
+            except OSError:
+                get_logger().warning("WORKER-STDERR-DEVNULL: temporary file unavailable")
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr_file if stderr_file is not None else subprocess.DEVNULL,
+                env=_worker_environment(),
                 # 较早的 POSIX CPython 仅在 close_fds=False 时支持此快速路径。
                 close_fds=os.name != "posix" or hasattr(os, "POSIX_SPAWN_CLOSEFROM"),
             ) as process:
@@ -174,10 +222,15 @@ class _HTTPWorker:
                 # Popen 清理时可能再次抛出断管；仅标记原先发生在写入/flush 的断管。
                 result.set_result((None, None, "stdin-broken-pipe"))
             else:
+                if isinstance(error, EOFError):
+                    # Popen 已回收子进程；由调用线程输出脱敏诊断，不在监控线程调用错误日志 sink。
+                    error.worker_stderr = _worker_stderr_last_line(stderr_file)
                 # 不保留含管道和消息缓冲区的 traceback。
                 result.set_exception(error.with_traceback(None))
         finally:
             self.close()
+            if stderr_file is not None:
+                stderr_file.close()
 
 
 class RetryConfig:
@@ -536,6 +589,11 @@ class Sender:
                     last_error = NetworkError("Connection failed")
                     self.logger.warning(f"Connection failed for webhook_id={webhook_identity(webhook_url)}")
                 else:
+                    detail = getattr(error, "worker_stderr", None)
+                    if detail:
+                        self.logger.error(
+                            "WORKER-STDERR-LASTLINE for webhook_id={}: {}", webhook_identity(webhook_url), detail,
+                        )
                     return self._unexpected_error(type(error).__name__, webhook_url)
 
             # 处理网络错误重试
