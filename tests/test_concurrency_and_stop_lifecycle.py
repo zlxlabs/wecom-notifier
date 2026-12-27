@@ -1,7 +1,5 @@
 import functools
 import json
-import linecache
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -249,19 +247,6 @@ def test_send_and_direct_enqueue_after_stop_fail_immediately(route, transport):
     assert sent == ["before"]
 
 
-def _post_hook_quota_sleep(thread):
-    """工作线程正卡在 @all 钩子里的 time.sleep（选择 webhook 或 acquire）。"""
-    frame = sys._current_frames().get(thread.ident)
-    if frame is None:
-        return False, []
-    top = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-    names = []
-    while frame is not None:
-        names.append(frame.f_code.co_name)
-        frame = frame.f_back
-    return "_post_send_hook" in names and "time.sleep" in top, names
-
-
 def _serve(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(
@@ -388,8 +373,8 @@ def test_debug_sink_block_across_stop_timeout_never_second_post(mode):
         server_thread.join(timeout=2)
 
 
-def test_pool_mention_all_aborts_after_quota_wait():
-    """正文已发出、@all 仍在真实配额等待时停机，窗口过后也不补发 @all。"""
+def test_pool_mention_all_aborts_after_quota_wait(monkeypatch):
+    """正文已发送；停机打断 @all 的配额等待，且不补发 @all。"""
     recorded = []
     body = threading.Event()
     markdown = {"msgtype": "markdown_v2", "markdown_v2": {"content": "hello"}}
@@ -412,34 +397,31 @@ def test_pool_mention_all_aborts_after_quota_wait():
     try:
         with notifier_module.WeComNotifier(max_retries=0) as notifier:
             limiter = notifier._get_or_create_rate_limiter(url)
-            limiter.time_window = 8  # 真实滑动窗口，只把 60 秒收成短于停机后续观察的长度。
+            limiter.time_window = 8
             for _ in range(limiter.max_count - 1):
                 limiter.acquire()
+            pool = notifier._get_or_create_pool([url])
+            entered_wait = threading.Event()
+            stop_wait = pool._stop_flag.wait
+
+            def observe_wait(delay):
+                assert delay > 0
+                entered_wait.set()
+                return stop_wait(delay)
+
+            monkeypatch.setattr(pool._stop_flag, "wait", observe_wait)
             result = notifier.send_markdown([url], "hello", mention_all=True)
-            assert body.wait(2)
+            assert body.wait(2) and entered_wait.wait(2)
             assert recorded == [markdown]
             assert limiter.get_available_count() == 0
-            worker = next(iter(notifier.webhook_pools.values()))
-            thread = worker.scheduler_thread
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                waiting, names = _post_hook_quota_sleep(thread)
-                if waiting:
-                    break
-                time.sleep(0.02)
-            else:
-                raise AssertionError(f"@all did not enter quota wait: {names}")
-            assert recorded == [markdown]
             started = time.monotonic()
-            notifier.stop_all()
-            assert 4.5 <= time.monotonic() - started < 7.5
-            assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
+            assert notifier.stop_all() == (True, None)
+            assert time.monotonic() - started < 1
+            assert result.wait(0) and result.error == "Post-send hook failed" and result.is_success() is False
             assert result.used_webhooks == [] and result.segment_count == 0
-            thread.join(timeout=10)
-            assert not thread.is_alive()
+            assert not pool.scheduler_thread.is_alive()
+            limiter.reset()
             assert recorded == [markdown]
-            assert result.error == STOP_TIMEOUT and result.is_success() is False
-            assert result.used_webhooks == [] and result.segment_count == 0
     finally:
         server.shutdown()
         server.server_close()

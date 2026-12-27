@@ -221,3 +221,18 @@ def test_pool_reselects_if_shared_quota_locks_after_selection(script, monkeypatc
         result = notifier.send_text([A, B], "shared quota")
         assert result.wait(0.5) and result.is_success()
     assert [url for url, _ in posts] == [B]
+
+
+def test_direct_sender_retains_bounded_rate_limit_retry(script, monkeypatch):
+    posts = script([45009, 0])
+    clock = SimpleNamespace(sleep=Mock())
+    monkeypatch.setattr(sender, "time", clock)
+    monkeypatch.setattr(sender, "RATE_LIMIT_WAIT_TIME", 65)
+    monkeypatch.setattr(sender, "RATE_LIMIT_MAX_RETRIES", 1)
+    direct = sender.Sender()
+    try:
+        assert direct.send_text(A, "direct") == (True, None)
+        clock.sleep.assert_called_once_with(65)
+        assert posts == [(A, {"msgtype": "text", "text": {"content": "direct"}})] * 2
+    finally:
+        direct.close()

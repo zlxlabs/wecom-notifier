@@ -391,9 +391,10 @@ def test_stop_timeout_reaps_only_slow_queue_while_other_drains(
         stop_pool = pool.stop
 
         def stop_and_release_other():
-            # 此时首个队列已超时，第二队列才开始自己的排空窗口。
+            # 首个队列已超时回收；让另一个队列在收到自己的停机信号前验证 45009 恢复。
             at_other_stop.append((slow_process.returncode, other_process.returncode))
             release_other.touch()
+            assert other.wait(2) and other.is_success()
             return stop_pool()
 
         with monkeypatch.context() as patch:
