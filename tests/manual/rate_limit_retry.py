@@ -3,7 +3,6 @@
 
 验证当webhook被其他程序触发频控时，消息能否正确重试并最终送达
 """
-import time
 import unittest
 from unittest.mock import Mock, patch, MagicMock
 import requests
@@ -170,7 +169,8 @@ class TestRateLimitRetry(unittest.TestCase):
 class TestRateLimiterServerFeedback(unittest.TestCase):
     """测试RateLimiter的服务端反馈机制"""
 
-    def test_mark_server_rate_limited(self):
+    @patch('wecom_notifier.core.rate_limiter.time.monotonic')
+    def test_mark_server_rate_limited(self, monotonic):
         """
         测试：标记服务端频控
 
@@ -178,28 +178,29 @@ class TestRateLimiterServerFeedback(unittest.TestCase):
         """
         from wecom_notifier.rate_limiter import RateLimiter
 
+        monotonic.return_value = 100
         limiter = RateLimiter(max_count=20, time_window=60)
 
         # 标记为服务端频控
         limiter.mark_server_rate_limited(lockout_duration=2)  # 使用较短的时间便于测试
 
         # 验证进入锁定期
-        self.assertGreater(limiter.lockout_until, time.time())
+        self.assertGreater(limiter.lockout_until, monotonic())
 
-        # 等待锁定期结束
-        time.sleep(2.1)
+        # 推进单调时钟，跨过解锁边界
+        monotonic.return_value += 2
+        self.assertLessEqual(limiter.lockout_until, monotonic())
 
-        # 验证锁定期已结束
-        self.assertLessEqual(limiter.lockout_until, time.time())
-
+    @patch('wecom_notifier.core.rate_limiter.time.monotonic')
     @patch('time.sleep')
-    def test_acquire_during_lockout(self, mock_sleep):
+    def test_acquire_during_lockout(self, mock_sleep, monotonic):
         """
         测试：锁定期内acquire会等待
         """
         from wecom_notifier.rate_limiter import RateLimiter
 
         limiter = RateLimiter()
+        monotonic.side_effect = [100, 100, 160]
 
         # 标记为服务端频控（锁定60秒）
         limiter.mark_server_rate_limited(lockout_duration=60)
@@ -208,7 +209,7 @@ class TestRateLimiterServerFeedback(unittest.TestCase):
         limiter.acquire()
 
         # 验证sleep被调用
-        self.assertGreater(mock_sleep.call_count, 0)
+        mock_sleep.assert_called_once_with(60)
 
 
 if __name__ == '__main__':
