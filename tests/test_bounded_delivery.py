@@ -11,7 +11,7 @@ from wecom_notifier.platforms.feishu.notifier import FeishuNotifier
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
-pytestmark = pytest.mark.usefixtures("inline_wecom_http", "fast_feishu_stop")
+pytestmark = pytest.mark.usefixtures("inline_wecom_http")
 
 
 class _Response:
@@ -49,7 +49,7 @@ def _patch_notifier_waits(monkeypatch, platform):
     if platform == "wecom":
         monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
         return
     monkeypatch.setattr("wecom_notifier.platforms.feishu.notifier.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.feishu.sender.time.sleep", lambda _delay: None)
@@ -141,7 +141,7 @@ def test_public_wecom_requests_obey_each_official_content_budget(monkeypatch):
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fake"
     cases = [
@@ -175,7 +175,7 @@ def test_wecom_pool_entry_uses_text_budget(monkeypatch):
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.core.pool_base.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     content = "POOL-BEGIN" + "池" * 1500 + "POOL-END"
     result = notifier.send_text(
@@ -203,7 +203,7 @@ def test_moderation_expansion_is_resegmented_before_http(monkeypatch, tmp_path):
     _mock_word_response(monkeypatch, "扩张词")
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -233,7 +233,7 @@ def test_moderation_block_still_fails_and_sends_the_existing_alert(monkeypatch, 
     _mock_word_response(monkeypatch, "唯一禁词")
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -355,7 +355,7 @@ def test_ordinary_inline_link_stays_whole_when_a_long_markdown_line_splits(monke
         prefix = "x" * (3800 - len("(Page 1/2)\n".encode("utf-8")) - 1)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
         notifier = WeComNotifier(max_retries=0)
         content = prefix + link + "z" * 300
         result = notifier.send_markdown(
@@ -404,7 +404,7 @@ def test_reviewed_multipage_text_gets_one_global_pagination_and_count(monkeypatc
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.core.pool_base.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -524,7 +524,7 @@ def test_split_code_fences_are_standalone_and_restore_only_boundary_newlines(
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     source = "标题相邻\n```text\n" + code_body + "\n```\nAFTER-CODE\n普通段落\n"
     result = notifier.send_markdown(

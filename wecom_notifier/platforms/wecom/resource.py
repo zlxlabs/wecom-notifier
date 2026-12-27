@@ -36,27 +36,8 @@ class WebhookResource:
         self.last_failure_time = 0.0
 
     def is_available(self) -> bool:
-        """
-        判断webhook是否可用
-
-        考虑因素：
-        1. 是否在冷却期（因为连续失败）
-        2. 是否有可用配额（通过rate_limiter检查）
-
-        Returns:
-            bool: 是否可用
-        """
-        # 检查是否在冷却期
-        if self.consecutive_failures > 0:
-            cooldown = self._calculate_cooldown()
-            elapsed = time.time() - self.last_failure_time
-
-            if elapsed < cooldown:
-                # 仍在冷却期
-                return False
-
-        # 不在冷却期，可用
-        return True
+        """是否未被故障冷却或服务端频控阻塞（本地配额单独评分）。"""
+        return self.get_cooldown_remaining() == 0
 
     def _calculate_cooldown(self) -> float:
         """
@@ -73,20 +54,12 @@ class WebhookResource:
         return cooldown
 
     def get_cooldown_remaining(self) -> float:
-        """
-        获取剩余冷却时间
-
-        Returns:
-            float: 剩余冷却时间（秒），如果不在冷却期则返回0
-        """
+        """返回故障冷却和服务端锁定中较长的剩余秒数。"""
+        server = self.rate_limiter.get_server_lockout_remaining()
         if self.consecutive_failures == 0:
-            return 0.0
-
-        cooldown = self._calculate_cooldown()
-        elapsed = time.time() - self.last_failure_time
-        remaining = max(0.0, cooldown - elapsed)
-
-        return remaining
+            return server
+        elapsed = time.monotonic() - self.last_failure_time
+        return max(server, self._calculate_cooldown() - elapsed)
 
     def mark_success(self):
         """标记发送成功，重置失败计数"""
@@ -98,7 +71,7 @@ class WebhookResource:
     def mark_failure(self):
         """标记发送失败，增加失败计数并进入冷却期"""
         self.consecutive_failures += 1
-        self.last_failure_time = time.time()
+        self.last_failure_time = time.monotonic()
 
     def get_priority_score(self) -> float:
         """

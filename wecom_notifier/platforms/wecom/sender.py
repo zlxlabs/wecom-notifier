@@ -13,6 +13,7 @@ import weakref
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from queue import Queue
+from types import SimpleNamespace
 from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
@@ -303,6 +304,17 @@ class Sender:
         finally:
             self._abort_local.should_abort = previous
 
+    @contextmanager
+    def _delivery_scope(self, rate_limiter, stop_flag=None):
+        """队列发送绑定共享限流器；池不传 stop_flag，由池接管 45009 重试。"""
+        previous = getattr(self._abort_local, "delivery", None)
+        delivery = SimpleNamespace(limiter=rate_limiter, stop_flag=stop_flag, failure_kind=None)
+        self._abort_local.delivery = delivery
+        try:
+            yield delivery
+        finally:
+            self._abort_local.delivery = previous
+
     def _should_abort(self) -> bool:
         should_abort = getattr(self._abort_local, "should_abort", None)
         return self._closed or bool(should_abort and should_abort())
@@ -422,8 +434,11 @@ class Sender:
         network_retry_count = 0  # 网络错误重试计数
         rate_limit_retry_count = 0  # 频控重试计数
         last_error = None
+        delivery = getattr(self._abort_local, "delivery", None)
 
         while True:
+            if delivery is not None:
+                delivery.failure_kind = "transient"
             if self._should_abort():
                 return False, "Aborted after stop timeout"
             try:
@@ -457,6 +472,8 @@ class Sender:
 
                 # 处理不同错误码
                 if errcode == ERRCODE_WEBHOOK_INVALID:
+                    if delivery is not None:
+                        delivery.failure_kind = "webhook"
                     error = WebhookInvalidError(
                         f"Invalid webhook (code {safe_errcode})"
                     )
@@ -476,27 +493,29 @@ class Sender:
                         f"webhook_id={webhook_identity(webhook_url)}"
                     )
 
+                    if delivery is not None:
+                        delivery.failure_kind = "rate_limit"
+                        delivery.limiter.mark_server_rate_limited(RATE_LIMIT_WAIT_TIME)
+                        if delivery.stop_flag is None:
+                            return False, str(error)
+
                     if rate_limit_retry_count < RATE_LIMIT_MAX_RETRIES:
                         rate_limit_retry_count += 1
-                        self.logger.warning(
-                            f"Webhook may have been rate-limited by other programs. "
-                            f"Waiting {RATE_LIMIT_WAIT_TIME}s before retry "
-                            f"(rate_limit_retry {rate_limit_retry_count}/{RATE_LIMIT_MAX_RETRIES})"
-                        )
-                        time.sleep(RATE_LIMIT_WAIT_TIME)
+                        if delivery is None:
+                            time.sleep(RATE_LIMIT_WAIT_TIME)
+                        elif delivery.limiter.acquire(stop_flag=delivery.stop_flag) is False:
+                            return False, f"{error}; interrupted by stop"
                         if self._should_abort():
                             return False, "Aborted after stop timeout"
-                        # 重置网络重试计数（新的一轮尝试）
                         network_retry_count = 0
                         continue
-                    else:
-                        self.logger.error(
-                            f"Rate limit retry exhausted ({RATE_LIMIT_MAX_RETRIES} times, "
-                            f"waited {RATE_LIMIT_MAX_RETRIES * RATE_LIMIT_WAIT_TIME}s total)"
-                        )
-                        return False, str(error)
+                    self.logger.error(f"Rate limit retry exhausted ({RATE_LIMIT_MAX_RETRIES} times)")
+                    return False, str(error)
 
                 else:
+                    # 仅确定由正文触发的错误跳过换址；未知 API 错误仍允许切换。
+                    if delivery is not None and type(errcode) is int and errcode in (44002, 44004, 45001, 45002):
+                        delivery.failure_kind = "content"
                     error = WeComError(f"API error {safe_errcode}")
                     self.logger.error(
                         f"API error {safe_errcode} for "

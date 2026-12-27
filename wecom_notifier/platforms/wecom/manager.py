@@ -130,7 +130,9 @@ class WebhookManager:
         abort_scope = getattr(type(native_sender), "abort_scope", None)
         if abort_scope is None:
             return self._process_message_body(message, result)
-        with abort_scope(native_sender, lambda: result.wait(0)):
+        with abort_scope(native_sender, lambda: result.wait(0)), native_sender._delivery_scope(
+            self.rate_limiter, self._stop_flag
+        ):
             return self._process_message_body(message, result)
 
     def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
@@ -147,7 +149,8 @@ class WebhookManager:
                 if result.wait(0):
                     return None
                 alert_msg = self.content_moderator.create_block_alert(message.content, message.id)
-                self.rate_limiter.acquire()
+                if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+                    return "Stopped while waiting for webhook quota"
                 if result.wait(0):
                     return None
                 self.sender.send_text(self.webhook_url, alert_msg)
@@ -165,8 +168,8 @@ class WebhookManager:
         for i, segment in enumerate(segments):
             if result.wait(0):
                 return None
-            # 频率控制
-            self.rate_limiter.acquire()
+            if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+                return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None
 
@@ -196,7 +199,8 @@ class WebhookManager:
         if message.needs_mention_all_workaround():
             self.logger.debug(f"Sending @all workaround for message {message.id}")
 
-            self.rate_limiter.acquire()
+            if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+                return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None
             success, error = self.sender.send_mention_all(self.webhook_url)

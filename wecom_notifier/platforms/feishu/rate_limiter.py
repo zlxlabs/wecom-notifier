@@ -4,7 +4,6 @@
 飞书的频率限制：100 条/分钟 + 5 条/秒
 需要同时满足两个限制条件。
 """
-import time
 
 from wecom_notifier.core.rate_limiter import RateLimiter
 from .constants import RATE_LIMIT_PER_MINUTE, RATE_LIMIT_PER_SECOND, RATE_LIMIT_WAIT_TIME
@@ -54,7 +53,10 @@ class DualRateLimiter:
 
     def _wait_for_server(self, stop_flag) -> bool:
         """单 worker 在阻塞式 acquire 前处理服务端冷却；返回是否被停机打断。"""
-        remaining = max(self.minute_limiter.lockout_until, self.second_limiter.lockout_until) - time.time()
+        remaining = max(
+            self.minute_limiter.get_server_lockout_remaining(),
+            self.second_limiter.get_server_lockout_remaining(),
+        )
         return remaining > 0 and stop_flag.wait(remaining)
 
     def get_available_count(self) -> int:
