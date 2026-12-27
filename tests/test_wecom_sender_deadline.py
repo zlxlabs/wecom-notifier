@@ -123,6 +123,19 @@ if sys.argv[0] == "-m":
         return real_getaddrinfo("127.0.0.1", port, *args, **kwargs)
 
     socket.getaddrinfo = getaddrinfo
+
+    if mode == "exit-after-post":
+        import requests
+
+        real_post = requests.post
+
+        def post(url, *args, **kwargs):
+            response = real_post(url, *args, **kwargs)
+            if first and urlsplit(url).hostname == "failover.localhost":
+                os._exit(7)  # HTTP 服务端已响应，向父进程写 stdout 回执前退出。
+            return response
+
+        requests.post = post
 ''')
         return marker
 

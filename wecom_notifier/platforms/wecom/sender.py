@@ -94,6 +94,7 @@ class _HTTPWorker:
             if should_abort is not None and should_abort():
                 return None, None, "aborted"
             remaining = deadline - time.monotonic()
+            # deadline 只限制等待；已完成的 HTTP 回复不能因调度越线而误报超时并重发（#46）。
             if result.done():
                 return result.result()
             if remaining <= 0:
@@ -127,6 +128,7 @@ class _HTTPWorker:
         if job is None:
             return
         result = job[0]
+        stdin_broken_pipe = False
         try:
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
@@ -146,8 +148,14 @@ class _HTTPWorker:
                         del job
                         if time.monotonic() >= deadline:
                             raise requests.Timeout()
-                        process.stdin.write(json.dumps(payload).encode("ascii") + b"\n")
-                        process.stdin.flush()
+                        wire = json.dumps(payload).encode("ascii") + b"\n"
+                        try:
+                            process.stdin.write(wire)
+                            process.stdin.flush()
+                        except BrokenPipeError:
+                            stdin_broken_pipe = True
+                            raise
+                        del wire
                         line = process.stdout.readline()
                         if not line:
                             raise EOFError("HTTP worker exited without a reply")
@@ -161,8 +169,12 @@ class _HTTPWorker:
         except Exception as error:
             if result.done():
                 raise
-            # 不保留含管道和消息缓冲区的 traceback。
-            result.set_exception(error.with_traceback(None))
+            if stdin_broken_pipe and isinstance(error, BrokenPipeError):
+                # Popen 清理时可能再次抛出断管；仅标记原先发生在写入/flush 的断管。
+                result.set_result((None, None, "stdin-broken-pipe"))
+            else:
+                # 不保留含管道和消息缓冲区的 traceback。
+                result.set_exception(error.with_traceback(None))
         finally:
             self.close()
 
@@ -256,12 +268,12 @@ class Sender:
                     reason = "exited"
                 else:
                     reply = worker.exchange(deadline, check, url, data, timeout)
-                    reusable = reply[2] != "aborted"
-                    return reply
-            except (EOFError, BrokenPipeError) as error:
-                if idle is None:
-                    raise
-                reason = type(error).__name__
+                    if reply[2] != "stdin-broken-pipe":
+                        reusable = reply[2] != "aborted"
+                        return reply
+                    if idle is None:
+                        return None, None, "BrokenPipeError"
+                    reason = "BrokenPipeError"
             finally:
                 with self._http_lock:
                     if reusable and not self._closed and not worker.closed and self._idle_worker is None:
@@ -272,7 +284,7 @@ class Sender:
                     worker.close_and_join()
                     with self._http_lock:
                         self._workers.pop(worker, None)
-            # 只有旧进程允许恢复；新进程即使也失败，仍按原错误返回。
+            # 仅在旧进程未收到完整请求时恢复；若已写完而等不到回执，不确定远端是否已处理。
             allow_reuse = False
             self.logger.warning(f"WORKER-REUSE-RECOVER ({reason}) for webhook_id={webhook_identity(url)}")
 
