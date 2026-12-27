@@ -174,28 +174,31 @@ class WebhookPoolBase(ABC):
     def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} in pool (type={message.msg_type})")
 
-        # 1. 分段：本地不可行计划在任何发送前显式失败。
+        # 先审核整条原文；跨硬切点的命中不能交给分段审核。
+        if (self.content_moderator and
+            self.content_moderator.enabled and
+            not self.should_skip_moderation(message.msg_type)):
+            content = self.content_moderator.moderate(
+                content=message.content, message_id=message.id, msg_type=message.msg_type
+            )
+            if content is None:
+                self.logger.warning(f"Message {message.id} blocked by content moderator in pool")
+                if not result.wait(0):
+                    self._send_block_alert(message, SegmentInfo(message.content, True, True), result)
+                return "Content blocked by moderator"
+            if content != message.content:
+                from copy import copy
+
+                message = copy(message)
+                message.content = content
+
+        # 本地不可行计划在任何发送前显式失败。
         try:
             segments = self._get_segments(message)
         except MessageSegmentOversizeError as error:
             return str(error)
         total_segments = len(segments)
-
         self.logger.debug(f"Message {message.id} split into {total_segments} segments")
-
-        # 2. 审核（如果启用且不跳过）
-        if (self.content_moderator and
-            self.content_moderator.enabled and
-            not self.should_skip_moderation(message.msg_type)):
-
-            try:
-                moderated_result = self._moderate_segments(message, segments, result)
-            except MessageSegmentOversizeError as error:
-                return str(error)
-            if moderated_result is None:
-                return "Content blocked by moderator"
-            segments = moderated_result
-            total_segments = len(segments)
 
         # 记录使用的 webhooks
         used_webhooks: Set[str] = set()

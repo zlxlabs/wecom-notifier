@@ -1,12 +1,22 @@
+import errno
 import json
 import logging
+import os
+import stat
+import sys
+from pathlib import Path
 from logging.handlers import RotatingFileHandler
+from urllib.parse import urlencode, urlunsplit
 
 import pytest
 import requests
 
+from wecom_notifier.core.exceptions import ConfigurationError
+from wecom_notifier.core.logger import get_logger
+from wecom_notifier.core.moderation import ContentModerator
 from wecom_notifier.core.moderation.sensitive_logger import SensitiveMessageLogger
 from wecom_notifier.core.moderation.word_loader import SensitiveWordLoader
+from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 
 
 URL_A = "https://example.test/words.txt?list=a"
@@ -162,3 +172,220 @@ def test_distinct_sources_keep_separate_cache_files(tmp_path, word_sources):
         (URL_A,): ["word_a"],
         (URL_B,): ["word_b"],
     }
+
+
+@pytest.mark.parametrize("module, package", [("ahocorasick", "pyahocorasick"), ("pypinyin", "pypinyin")])
+def test_explicit_moderation_requires_dependencies(monkeypatch, module, package):
+    monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(ConfigurationError, match=rf"Missing packages: {package}"):
+        WeComNotifier(enable_content_moderation=True)
+
+
+@pytest.mark.parametrize("urls", [[], [URL_A]])
+def test_invalid_strategy_fails_even_without_words(tmp_path, word_sources, urls):
+    with pytest.raises(ValueError, match="Unknown strategy: typo"):
+        WeComNotifier(enable_content_moderation=True, moderation_config={
+            "strategy": "typo", "sensitive_word_urls": urls, "cache_dir": str(tmp_path),
+        })
+    assert not list(tmp_path.iterdir())
+
+
+def test_unavailable_words_without_cache_leave_moderation_disabled(tmp_path, word_sources):
+    word_sources.clear()
+    notifier = WeComNotifier(enable_content_moderation=True, moderation_config={
+        "sensitive_word_urls": [URL_A], "cache_dir": str(tmp_path),
+    })
+    try:
+        assert notifier.content_moderator.enabled is False
+    finally:
+        notifier.stop_all()
+
+
+@pytest.mark.parametrize("header, encoding, bom", [
+    ("text/plain", "utf-8", b""),
+    ("text/plain", "utf-8", b"\xef\xbb\xbf"),
+    ('text/plain; charset="UTF-8"', "utf-8", b"\xef\xbb\xbf"),
+    ("text/plain; charset=gb18030", "gb18030", b""),
+])
+def test_moderator_detects_words_from_http_bytes(monkeypatch, tmp_path, header, encoding, bom):
+    response = requests.Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = header
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    response._content = bom + "中文词\r\n".encode(encoding)
+    monkeypatch.setattr(requests, "get", lambda url, timeout: response)
+    moderator = ContentModerator({
+        "sensitive_word_urls": [URL_A], "cache_dir": str(tmp_path), "log_sensitive_messages": False,
+    })
+    assert moderator.moderate("有中文词") == "有[敏感词]"
+
+
+@pytest.mark.parametrize("failure", ["503", b"\xff\n", b"# comment only\n"])
+def test_partial_download_preserves_complete_cache(tmp_path, word_sources, monkeypatch, failure):
+    loader = SensitiveWordLoader({"cache_dir": str(tmp_path), "sensitive_word_urls": [URL_A, URL_B]})
+    assert set(loader.load()) == {"word_a", "word_b"}
+    cache = Path(loader.cache_file)
+    original = cache.read_bytes()
+    original_get = requests.get
+
+    def get(url, *, timeout):
+        response = original_get(url, timeout=timeout)
+        if url == URL_A:
+            response._content = b"new_word_a\n"
+        elif failure == "503":
+            response.status_code = 503
+        else:
+            response._content = failure
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append((event.record["level"].name, event.record["message"])))
+    try:
+        assert set(loader.load()) == {"word_a", "word_b", "new_word_a"}
+    finally:
+        logger.remove(sink)
+    assert cache.read_bytes() == original
+    assert any(level == "WARNING" and URL_B.partition("?")[0] in message for level, message in logs)
+    assert all(URL_B not in message for _, message in logs)
+    assert not any("Successfully loaded" in message for _, message in logs)
+
+
+@pytest.mark.parametrize("failure", ["empty", "503", "connection", "invalid-url"])
+def test_word_source_diagnostics_do_not_log_url_credentials(monkeypatch, tmp_path, failure):
+    # scheme 与 netloc 分开传给 urlunsplit，查询由 urlencode 组装，源码不再写带 userinfo 的完整 URL。
+    url = urlunsplit((
+        "https",
+        "test-user:test-password@example.test:8443",
+        "/words.txt",
+        urlencode((("token", "test-token"),)),
+        "test-fragment",
+    ))
+    expected_source = "https://example.test:8443/words.txt"
+    if failure == "invalid-url":
+        url = url.replace("example.test", "[invalid")
+        expected_source = "<invalid URL>"
+
+    def get(actual_url, *, timeout):
+        assert actual_url == url
+        if failure == "connection":
+            raise requests.ConnectionError(f"Failed to request {actual_url}")
+        if failure == "invalid-url":
+            raise requests.exceptions.InvalidURL(f"Failed to parse {actual_url}")
+        response = requests.Response()
+        response.url = actual_url
+        response.status_code = 503 if failure == "503" else 200
+        response._content = b"# no words\n"
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append((event.record["level"].name, event.record["message"])))
+    try:
+        assert SensitiveWordLoader({"cache_dir": str(tmp_path), "sensitive_word_urls": [url]}).load() == []
+    finally:
+        logger.remove(sink)
+    assert any(level == "WARNING" and expected_source in message for level, message in logs)
+    for secret in ("test-user", "test-password", "test-token", "test-fragment"):
+        assert all(secret not in message for _, message in logs)
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_cache_publish_failure_keeps_moderation_active_and_cleans_temp(tmp_path, word_sources, monkeypatch, stage):
+    config = {"cache_dir": str(tmp_path), "sensitive_word_urls": [URL_A], "log_sensitive_messages": False}
+    loader = SensitiveWordLoader(config)
+    assert loader.load() == ["word_a"]
+    cache = Path(loader.cache_file)
+    original = cache.read_bytes()
+    word_sources[URL_A] = "新词\n"
+    attempted = []
+
+    def fail_write(payload, stream, **kwargs):
+        temporary = Path(stream.name)
+        assert temporary.parent == cache.parent and temporary != cache
+        assert cache.read_bytes() == original
+        assert payload["words"] == ["新词"]
+        stream.write('{"words": [')
+        attempted.append(temporary)
+        raise OSError(errno.ENOSPC, "cache write failed")
+
+    def fail_replace(src, dst):
+        temporary = Path(src)
+        assert temporary.parent == cache.parent and Path(dst) == cache
+        assert cache.read_bytes() == original
+        assert json.loads(temporary.read_bytes().decode("utf-8"))["words"] == ["新词"]
+        attempted.append(temporary)
+        raise PermissionError(errno.EACCES, "cache replace failed")
+
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append((event.record["level"].name, event.record["message"])))
+    try:
+        with monkeypatch.context() as patch:
+            if stage == "write":
+                patch.setattr(json, "dump", fail_write)
+            else:
+                patch.setattr(os, "replace", fail_replace)
+            moderator = ContentModerator(config)
+    finally:
+        logger.remove(sink)
+
+    assert moderator.enabled
+    assert moderator.moderate("新词 word_a") == "[敏感词] word_a"
+    (temporary,) = attempted
+    assert not temporary.exists()
+    assert cache.read_bytes() == original
+    assert any(level == "WARNING" and "cache" in message and "using downloaded words" in message
+               for level, message in logs)
+
+
+def test_complete_download_publishes_cache_by_atomic_replace(tmp_path, word_sources, monkeypatch):
+    loader = SensitiveWordLoader({"cache_dir": str(tmp_path), "sensitive_word_urls": [URL_A, URL_B]})
+    assert set(loader.load()) == {"word_a", "word_b"}
+    cache = Path(loader.cache_file)
+    original = cache.read_bytes()
+    word_sources[URL_A] = "新词\n"
+    real_replace = os.replace
+    published = []
+
+    def replace(src, dst):
+        assert Path(dst) == cache
+        assert Path(src).parent == cache.parent and Path(src) != cache
+        assert cache.read_bytes() == original
+        candidate = Path(src).read_bytes()
+        payload = json.loads(candidate.decode("utf-8"))
+        assert set(payload["words"]) == {"新词", "word_b"}
+        assert payload["word_count"] == 2 and payload["source_urls"] == [URL_A, URL_B]
+        real_replace(src, dst)
+        published.append(candidate)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert set(loader.load()) == {"新词", "word_b"}
+    assert published == [cache.read_bytes()]
+    assert list(tmp_path.iterdir()) == [cache]
+
+
+def test_sensitive_log_modes_survive_two_rotations_under_common_umask(tmp_path):
+    existing = tmp_path / "shared"
+    existing.mkdir()
+    existing.chmod(0o755)
+    path = existing / "private" / "nested" / "audit.log"
+    previous_umask = os.umask(0o022)
+    try:
+        audit = SensitiveMessageLogger(str(path), max_bytes=400, backup_count=2)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        for index in range(3):
+            audit.log_sensitive_message(str(index), "敏感" * 30, ["敏感"], "block", "text")
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous_umask)
+
+    for name, message_id in (("audit.log", "2"), ("audit.log.1", "1"), ("audit.log.2", "0")):
+        log = path.with_name(name)
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        assert json.loads(log.read_bytes().decode("utf-8"))["message_id"] == message_id
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.parent.parent.stat().st_mode) == 0o700

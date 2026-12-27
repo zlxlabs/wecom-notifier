@@ -20,6 +20,8 @@ from .constants import (
 # 默认最大字节数（可被平台覆盖）
 DEFAULT_MAX_BYTES = 3800
 _INLINE_LINK_PATTERN = re.compile(r"!?\[[^\]]+\]\([^)]+\)")
+_FENCE_LINE_END = r"(?:\r\n|\r|\n)?"
+_FENCE_OPEN_PATTERN = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)" + _FENCE_LINE_END)
 
 
 class MessageSegmentOversizeError(ValueError):
@@ -129,23 +131,27 @@ class MessageSegmenter:
         return chunks
 
     @staticmethod
+    def _unicode_prefix_end(text: str, start: int, capacity: int, measure) -> int:
+        """只扫描放得下的前缀；剩余空间不足不是分段错误。"""
+        end = start
+        while end < len(text):
+            capacity -= measure(text[end])
+            if capacity < 0:
+                break
+            end += 1
+        return end
+
+    @staticmethod
     def _split_unicode(text: str, limit: int, measure=None) -> List[str]:
         """按完整 Unicode code point 切分，任何单字符不跨段、不丢失。"""
         size = measure or (lambda value: len(value.encode("utf-8")))
-        parts, current, current_size = [], "", 0
-        for char in text:
-            char_size = size(char)
-            if char_size > limit:
+        parts, start = [], 0
+        while start < len(text):
+            end = MessageSegmenter._unicode_prefix_end(text, start, limit, size)
+            if end == start:
                 raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: one character exceeds budget")
-            if current and current_size + char_size > limit:
-                parts.append(current)
-                current = char
-                current_size = char_size
-            else:
-                current += char
-                current_size += char_size
-        if current:
-            parts.append(current)
+            parts.append(text[start:end])
+            start = end
         return parts or [""]
 
     def _append_markdown_text(self, text: str, current: str, limit: int, measure):
@@ -154,21 +160,15 @@ class MessageSegmenter:
 
         def append_fragment(fragment):
             nonlocal current
-            while fragment:
+            start = 0
+            while start < len(fragment):
                 capacity = limit - self._size(current, measure)
-                if capacity <= 0:
-                    emitted.append(current)
-                    current = ""
-                    continue
-                if self._size(fragment[0], measure) > capacity:
-                    if current:
-                        emitted.append(current)
-                        current = ""
-                        continue
-                part = self._split_unicode(fragment, capacity, measure)[0]
-                current += part
-                fragment = fragment[len(part):]
-                if fragment:
+                end = self._unicode_prefix_end(fragment, start, capacity, measure)
+                if end == start and not current:
+                    raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: one character exceeds budget")
+                current += fragment[start:end]
+                start = end
+                if start < len(fragment):
                     emitted.append(current)
                     current = ""
 
@@ -208,12 +208,14 @@ class MessageSegmenter:
         i = 0
         while i < len(lines):
             line = lines[i]
-            fence = re.match(r"^\s*(`{3,}|~{3,})", line)
-            if fence:
-                marker = fence.group(1)
+            fence = _FENCE_OPEN_PATTERN.fullmatch(line)
+            if fence and (fence[1][0] == "~" or "`" not in fence[2]):
+                marker = fence[1]
+                close_pattern = re.compile(
+                    rf" {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*" + _FENCE_LINE_END
+                )
                 close_index = next((j for j in range(i + 1, len(lines))
-                                    if re.match(r"^\s*" + re.escape(marker[0]) +
-                                                r"{" + str(len(marker)) + r",}\s*(?:\n)?$", lines[j])), None)
+                                    if close_pattern.fullmatch(lines[j])), None)
                 if close_index is not None:
                     opening = line
                     closing = lines[close_index]
@@ -224,33 +226,26 @@ class MessageSegmenter:
                             flush()
                         current += whole
                     else:
-                        boundary_newline = "\n"
+                        boundary_newline = "\r\n" if opening.endswith("\r\n") else "\n"
+                        if opening.endswith("\r"):
+                            boundary_newline = "\r"
                         overhead = self._size(opening + boundary_newline + closing, measure)
                         inner_limit = limit - overhead
                         if inner_limit <= 0:
                             raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: code fences exceed budget")
-                        first_limit = inner_limit
-                        if current:
-                            first_limit = limit - self._size(
-                                current + opening + boundary_newline + closing, measure
-                            )
-                            if first_limit <= 0 or (
-                                body and self._size(body[0], measure) > first_limit
-                            ):
-                                flush()
-                                first_limit = inner_limit
-                        first_parts = self._split_unicode(body, first_limit, measure)
-                        first = current + opening + first_parts[0] + boundary_newline + closing
-                        if self._size(first, measure) > limit:
-                            raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: code block cannot fit")
-                        chunks.append(first)
-                        current = ""
-                        remaining = body[len(first_parts[0]):]
-                        for part in self._split_unicode(remaining, inner_limit, measure):
-                            code_part = opening + part + boundary_newline + closing
+                        first_limit = inner_limit - self._size(current, measure)
+                        first_end = self._unicode_prefix_end(body, 0, first_limit, measure)
+                        if not first_end and current:
+                            flush()
+                            first_end = self._unicode_prefix_end(body, 0, inner_limit, measure)
+                        if not first_end:
+                            raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: one character exceeds budget")
+                        for part in [body[:first_end], *self._split_unicode(body[first_end:], inner_limit, measure)]:
+                            code_part = current + opening + part + boundary_newline + closing
                             if self._size(code_part, measure) > limit:
                                 raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: code block cannot fit")
                             chunks.append(code_part)
+                            current = ""
                     i = close_index + 1
                     continue
 
