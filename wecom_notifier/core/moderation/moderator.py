@@ -41,8 +41,11 @@ class ContentModerator:
 
         Raises:
             ConfigurationError: 如果缺少必需的依赖
+            ValueError: 如果审核策略无效
         """
-        # 运行时检查依赖
+        strategy_name = config.get("strategy", "replace")
+        self.strategy = create_strategy(strategy_name)
+        self.strategy_name = strategy_name
         self._check_dependencies()
 
         self.logger = get_logger()
@@ -56,17 +59,11 @@ class ContentModerator:
         words = word_loader.load()
 
         if not words:
-            self.logger.warning("No sensitive words loaded, content moderation will be disabled")
             return
 
         # 初始化过滤器
         self.filter = ContentFilter()
         self.filter.load_words(words)
-
-        # 创建策略
-        strategy_name = config.get("strategy", "replace")
-        self.strategy = create_strategy(strategy_name)
-        self.strategy_name = strategy_name
 
         # 初始化敏感消息日志记录器（如果启用）
         if config.get("log_sensitive_messages", True):

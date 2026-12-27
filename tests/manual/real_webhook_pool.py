@@ -2,22 +2,20 @@
 真实Webhook池测试 - 使用实际的企业微信webhook地址
 测试所有功能和边界情况
 """
+import os
 import sys
 import time
 from wecom_notifier import InvalidParameterError, WeComNotifier
+
+WEBHOOK_URLS = [url.strip() for url in os.getenv("WECOM_TEST_WEBHOOK_URLS", "").split(",")]
+if len(WEBHOOK_URLS) != 3 or not all(WEBHOOK_URLS):
+    raise SystemExit("请通过 WECOM_TEST_WEBHOOK_URLS 配置三个英文逗号分隔的企微测试群 webhook URL。")
 
 # 设置UTF-8编码输出（Windows兼容）
 if sys.platform == 'win32':
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
-# 真实的webhook地址
-WEBHOOK_URLS = [
-    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=dd2cc41e-0388-4b04-9385-71efed5ea76c",
-    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=f1fa66dd-a1b0-4893-af75-5dab9d993182",
-    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=01ae2f25-ec29-4256-9fc1-22450f88add7"
-]
 
 
 def print_section(title):
@@ -157,13 +155,12 @@ def test_4_high_frequency_sending():
     for result in results:
         if result.is_success():
             for url in result.used_webhooks:
-                # 提取key部分用于显示
-                key = url.split("key=")[1] if "key=" in url else url
-                webhook_usage[key] = webhook_usage.get(key, 0) + 1
+                slot = WEBHOOK_URLS.index(url) + 1
+                webhook_usage[slot] = webhook_usage.get(slot, 0) + 1
 
     print("\n📊 Webhook使用分布:")
-    for key, count in webhook_usage.items():
-        print(f"   {key[:8]}...: {count} 次")
+    for slot, count in webhook_usage.items():
+        print(f"   Webhook {slot}: {count} 次")
 
     # 验证结果
     assert success_count == len(results), f"所有消息应该发送成功，实际成功 {success_count}/{len(results)}"
@@ -372,12 +369,12 @@ def test_10_stress_test():
     for result in results:
         if result.is_success():
             for url in result.used_webhooks:
-                key = url.split("key=")[1][:8] if "key=" in url else url
-                webhook_usage[key] = webhook_usage.get(key, 0) + 1
+                slot = WEBHOOK_URLS.index(url) + 1
+                webhook_usage[slot] = webhook_usage.get(slot, 0) + 1
 
     print("\n📊 Webhook使用分布:")
-    for key, count in webhook_usage.items():
-        print(f"   {key}...: {count} 次")
+    for slot, count in webhook_usage.items():
+        print(f"   Webhook {slot}: {count} 次")
 
     # 计算负载均衡偏差
     if webhook_usage:

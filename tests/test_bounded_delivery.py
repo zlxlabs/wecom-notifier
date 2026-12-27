@@ -49,7 +49,7 @@ def _patch_notifier_waits(monkeypatch, platform):
     if platform == "wecom":
         monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
         return
     monkeypatch.setattr("wecom_notifier.platforms.feishu.notifier.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.feishu.sender.time.sleep", lambda _delay: None)
@@ -141,7 +141,7 @@ def test_public_wecom_requests_obey_each_official_content_budget(monkeypatch):
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fake"
     cases = [
@@ -175,7 +175,7 @@ def test_wecom_pool_entry_uses_text_budget(monkeypatch):
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.core.pool_base.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     content = "POOL-BEGIN" + "池" * 1500 + "POOL-END"
     result = notifier.send_text(
@@ -191,17 +191,19 @@ def test_wecom_pool_entry_uses_text_budget(monkeypatch):
     assert "POOL-BEGIN" in "".join(texts) and "POOL-END" in "".join(texts)
 
 
+def _mock_word_response(monkeypatch, words):
+    response = requests.Response()
+    response.status_code = 200
+    response._content = words.encode("utf-8")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+
 def test_moderation_expansion_is_resegmented_before_http(monkeypatch, tmp_path):
     prepared = _capture_prepared(monkeypatch)
-    class _Words:
-        text = "扩张词"
-        @staticmethod
-        def raise_for_status():
-            return None
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _Words())
+    _mock_word_response(monkeypatch, "扩张词")
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -228,16 +230,10 @@ def test_moderation_expansion_is_resegmented_before_http(monkeypatch, tmp_path):
 def test_moderation_block_still_fails_and_sends_the_existing_alert(monkeypatch, tmp_path):
     prepared = _capture_prepared(monkeypatch)
 
-    class _Words:
-        text = "唯一禁词"
-        @staticmethod
-        def raise_for_status():
-            return None
-
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _Words())
+    _mock_word_response(monkeypatch, "唯一禁词")
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -359,7 +355,7 @@ def test_ordinary_inline_link_stays_whole_when_a_long_markdown_line_splits(monke
         prefix = "x" * (3800 - len("(Page 1/2)\n".encode("utf-8")) - 1)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
         monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+        monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
         notifier = WeComNotifier(max_retries=0)
         content = prefix + link + "z" * 300
         result = notifier.send_markdown(
@@ -404,17 +400,11 @@ def test_ordinary_inline_link_stays_whole_when_a_long_markdown_line_splits(monke
 def test_reviewed_multipage_text_gets_one_global_pagination_and_count(monkeypatch, tmp_path, entry):
     prepared = _capture_prepared(monkeypatch)
 
-    class _Words:
-        text = "扩张词"
-        @staticmethod
-        def raise_for_status():
-            return None
-
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _Words())
+    _mock_word_response(monkeypatch, "扩张词")
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.core.pool_base.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(
         max_retries=0,
         enable_content_moderation=True,
@@ -448,10 +438,9 @@ def test_reviewed_multipage_text_gets_one_global_pagination_and_count(monkeypatc
     notifier.stop_all()
 
     assert result.success is True
-    assert len(reviewed_inputs) > 1
-    assert len(reviewed_inputs) == len(reviewed_outputs)
-    assert "".join(reviewed_inputs) == content
-    assert len(prepared) > len(reviewed_inputs)
+    assert reviewed_inputs == [content]
+    assert reviewed_outputs == [content.replace("扩张词", "[敏感词]")]
+    assert len(prepared) > 1
     texts = [_request_payload(request)["text"]["content"] for request in prepared]
     assert all(len(text.encode("utf-8")) <= 2048 for text in texts)
     recovered = []
@@ -467,6 +456,63 @@ def test_reviewed_multipage_text_gets_one_global_pagination_and_count(monkeypatc
         assert result.segment_count == len(texts)
 
 
+@pytest.mark.parametrize("entry", ["single", "pool"])
+@pytest.mark.parametrize("strategy", ["replace", "block"])
+def test_public_text_moderates_cross_cut_word_before_one_final_plan(monkeypatch, tmp_path, entry, strategy):
+    prepared = _capture_prepared(monkeypatch)
+    _patch_notifier_waits(monkeypatch, "wecom")
+    _mock_word_response(monkeypatch, "敏感词\n敏感内容")
+    notifier = WeComNotifier(enable_content_moderation=True, moderation_config={
+        "sensitive_word_urls": ["https://words.invalid/cross-cut"], "strategy": strategy,
+        "cache_dir": str(tmp_path), "log_sensitive_messages": False,
+    })
+    operations = []
+    messages = []
+    moderate = notifier.content_moderator.moderate
+    segment = notifier.segmenter._segment_bounded
+    send_message = notifier._send_message
+
+    def dispatch(webhook_url, message, async_send):
+        messages.append(message)
+        return send_message(webhook_url, message, async_send)
+
+    def review(content, **kwargs):
+        operations.append(("moderate", content))
+        return moderate(content, **kwargs)
+
+    def plan(content, *args, **kwargs):
+        operations.append(("segment", content))
+        return segment(content, *args, **kwargs)
+
+    monkeypatch.setattr(notifier, "_send_message", dispatch)
+    monkeypatch.setattr(notifier.content_moderator, "moderate", review)
+    monkeypatch.setattr(notifier.segmenter, "_segment_bounded", plan)
+    url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fake-cross-cut-"
+    urls = url + "a" if entry == "single" else [url + "a", url + "b"]
+    content = "中" * 678 + "敏感词" + "中" * 100
+    replaced = content.replace("敏感词", "[敏感词]")
+    try:
+        result = notifier.send_text(urls, content, async_send=False)
+    finally:
+        notifier.stop_all()
+
+    assert [message.content for message in messages] == [content]
+    texts = [_request_payload(request)["text"]["content"] for request in prepared]
+    if strategy == "block":
+        assert result.success is False
+        assert result.error == "Content blocked by moderator"
+        assert operations == [("moderate", content)]
+        (alert,) = texts
+        assert "敏感词" not in alert
+        assert alert.endswith("原始内容预览: [内容已脱敏]")
+    else:
+        assert result.success is True
+        assert operations == [("moderate", content), ("segment", replaced)]
+        assert len(texts) > 1
+        assert "".join(_assert_global_pages(texts)) == replaced
+    assert all(len(text.encode("utf-8")) <= 2048 for text in texts)
+
+
 @pytest.mark.parametrize(
     "code_body",
     ["x" * 9000, "a\n" * 4500],
@@ -478,7 +524,7 @@ def test_split_code_fences_are_standalone_and_restore_only_boundary_newlines(
     prepared = _capture_prepared(monkeypatch)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.manager.time.sleep", lambda _delay: None)
     monkeypatch.setattr("wecom_notifier.platforms.wecom.sender.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter: None)
+    monkeypatch.setattr("wecom_notifier.core.rate_limiter.RateLimiter.acquire", lambda _limiter, **_kw: None)
     notifier = WeComNotifier(max_retries=0)
     source = "标题相邻\n```text\n" + code_body + "\n```\nAFTER-CODE\n普通段落\n"
     result = notifier.send_markdown(

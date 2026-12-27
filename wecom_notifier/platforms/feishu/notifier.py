@@ -11,7 +11,8 @@
 import threading
 import queue
 import time
-from typing import Optional, List, Union, Dict, Any
+from html import escape
+from typing import Optional, List, Dict
 
 from wecom_notifier.core.logger import get_logger
 from wecom_notifier.core.models import SendResult
@@ -27,6 +28,16 @@ from .constants import (
     _MAX_REQUEST_BODY_BYTES,
     DEFAULT_CARD_TEMPLATE,
 )
+
+
+_DRAIN_TIMEOUT = 5.0
+
+
+def _reject_stopped(logger, result: SendResult) -> SendResult:
+    error = "FEISHU-STOPPED-REJECT: Notifier has been stopped"
+    result.mark_failed(error)
+    logger.warning(f"{error} (message_id={result.message_id})")
+    return result
 
 
 class FeishuMessage:
@@ -49,7 +60,7 @@ class FeishuMessage:
         self.title = title or "通知"
         self.template = template
         self.mention_all = mention_all
-        self.mentions = mentions or []
+        self.mentions = list(mentions) if mentions is not None else []
         self.segment_interval = segment_interval
 
     def needs_mention_all_workaround(self) -> bool:
@@ -106,7 +117,8 @@ class FeishuNotifier:
 
         # 管理器缓存（每个 webhook 一个）
         self._managers: Dict[str, "_FeishuWebhookManager"] = {}
-        self._managers_lock = threading.Lock()
+        self._managers_lock = threading.RLock()
+        self._stopped = False
 
         self.logger.info("FeishuNotifier initialized")
 
@@ -187,8 +199,10 @@ class FeishuNotifier:
         Returns:
             SendResult: 发送结果
         """
-        manager = self._get_or_create_manager(webhook_url)
-        result = manager.enqueue(message)
+        with self._managers_lock:
+            if self._stopped:
+                return _reject_stopped(self.logger, SendResult(message.id))
+            result = self._get_or_create_manager(webhook_url).enqueue(message)
 
         if not async_send:
             result.wait()
@@ -209,8 +223,13 @@ class FeishuNotifier:
     def stop_all(self):
         """停止所有 Webhook 管理器"""
         with self._managers_lock:
-            for manager in self._managers.values():
-                manager.stop()
+            self._stopped = True
+            managers = tuple(self._managers.values())
+        deadline = time.monotonic() + _DRAIN_TIMEOUT
+        for manager in managers:
+            manager._begin_stop()
+        for manager in managers:
+            manager.stop(timeout=max(0, deadline - time.monotonic()))
 
     def __del__(self):
         """析构函数"""
@@ -239,7 +258,8 @@ class _FeishuWebhookManager:
 
         # 消息队列
         self.message_queue: queue.Queue = queue.Queue()
-        self.results: Dict[str, SendResult] = {}
+        self._pending_results = set()
+        self._lock = threading.Lock()
 
         # 停止标志
         self._stop_flag = threading.Event()
@@ -259,8 +279,11 @@ class _FeishuWebhookManager:
     def enqueue(self, message: FeishuMessage) -> SendResult:
         """将消息加入队列"""
         result = SendResult(message.id)
-        self.results[message.id] = result
-        self.message_queue.put(message)
+        with self._lock:
+            if self._stop_flag.is_set():
+                return _reject_stopped(self.logger, result)
+            self._pending_results.add(result)
+            self.message_queue.put((message, result))
 
         self.logger.debug(
             f"Feishu message {message.id} enqueued (type={message.msg_type})"
@@ -274,37 +297,36 @@ class _FeishuWebhookManager:
             f"(webhook_id={webhook_identity(self.webhook_url)})"
         )
 
-        while not self._stop_flag.is_set():
+        while True:
+            item = self.message_queue.get()
             try:
-                message = self.message_queue.get(timeout=1)
-            except queue.Empty:
-                continue
-
-            try:
-                self._process_message(message)
-            except Exception as e:
-                self.logger.error(
-                    f"Error processing Feishu message {message.id} "
-                    f"({type(e).__name__})"
-                )
-                result = self.results.get(message.id)
-                if result:
-                    result.mark_failed(f"Internal error ({type(e).__name__})")
+                if item is None:
+                    return
+                message, result = item
+                error = None
+                if not result.wait(0):
+                    try:
+                        with self.sender._delivery_scope(self._stop_flag, result, self.rate_limiter):
+                            error = self._process_message(message, result)
+                    except Exception as e:
+                        error = f"Internal error ({type(e).__name__})"
+                        self.logger.error(f"Error processing Feishu message {message.id}: {error}")
+                with self._lock:
+                    self._pending_results.discard(result)
+                    if not result.wait(0):
+                        if error is None:
+                            result.mark_success()
+                        else:
+                            result.mark_failed(error)
             finally:
                 self.message_queue.task_done()
 
-    def _process_message(self, message: FeishuMessage):
-        """处理单条消息"""
-        result = self.results.get(message.id)
-        if not result:
-            self.logger.error(f"Result not found for Feishu message {message.id}")
-            return
-
+    def _process_message(self, message: FeishuMessage, result: SendResult) -> Optional[str]:
+        """发送消息并返回错误；终态只由队列线程和停机逻辑在同一把锁下发布。"""
         self.logger.info(
             f"Processing Feishu message {message.id} (type={message.msg_type})"
         )
 
-        # 处理 @ 功能
         content = message.content
         if message.msg_type == MSG_TYPE_TEXT:
             content = self._add_mentions(content, message)
@@ -313,18 +335,17 @@ class _FeishuWebhookManager:
         try:
             plans = self._plan_segments(message, content)
         except MessageSegmentOversizeError as error:
-            result.mark_failed(str(error))
-            return
+            return str(error)
         total_segments = len(plans)
 
-        self.logger.debug(
-            f"Feishu message {message.id} split into {total_segments} segments"
-        )
-
-        # 发送每个分段
         for i, (segment, page_title) in enumerate(plans):
-            # 频率控制
+            if result.wait(0):
+                return None
+            if self.rate_limiter._wait_for_server(self._stop_flag):
+                return f"Server rate-limited during shutdown ({i}/{total_segments} segments sent)"
             self.rate_limiter.acquire()
+            if result.wait(0):
+                return None
 
             # 发送
             if message.msg_type == MSG_TYPE_TEXT:
@@ -340,29 +361,19 @@ class _FeishuWebhookManager:
                     template=message.template
                 )
 
-            if success:
-                self.logger.debug(
-                    f"Feishu segment {i + 1}/{total_segments} sent for message {message.id}"
+            if not success:
+                return (
+                    f"Segment {i + 1}/{total_segments} failed "
+                    f"({i}/{total_segments} segments sent): {error or 'send failed'}"
                 )
-            else:
-                safe_error = error or "send failed"
-                self.logger.error(
-                    f"Feishu segment {i + 1}/{total_segments} failed: {safe_error}"
-                )
-                result.mark_failed(safe_error)
-                return
 
-            # 分段间延迟
-            if i < total_segments - 1:
-                time.sleep(message.segment_interval / 1000.0)
-
-        # 成功
-        result.segment_count = total_segments
-        result.mark_success()
-
-        self.logger.info(
-            f"Feishu message {message.id} sent successfully ({total_segments} segments)"
-        )
+            with self._lock:
+                if result.wait(0):
+                    return None
+                result.segment_count = i + 1
+            if i + 1 < total_segments and result.wait(message.segment_interval / 1000.0):
+                return None
+        return None
 
     def _plan_segments(self, message: FeishuMessage, content: str):
         if message.msg_type == MSG_TYPE_TEXT:
@@ -384,14 +395,9 @@ class _FeishuWebhookManager:
 
         page_guess = 1
         while True:
-            titles = [
-                message.title if page_guess == 1 else f"{message.title} ({page}/{page_guess})"
-                for page in range(1, page_guess + 1)
-            ]
-            base_size = max(
-                self.sender._card_body_size(self.webhook_url, "", title, message.template)
-                for title in titles
-            )
+            # 最大页码的标题最宽，不需要逐页序列化空卡片来估算预算。
+            widest_title = message.title if page_guess == 1 else f"{message.title} ({page_guess}/{page_guess})"
+            base_size = self.sender._card_body_size(self.webhook_url, "", widest_title, message.template)
             budget = _MAX_REQUEST_BODY_BYTES - base_size
             if budget <= 0:
                 raise MessageSegmentOversizeError("MESSAGE_SEGMENT_OVERSIZE: Feishu card header exceeds request budget")
@@ -402,7 +408,8 @@ class _FeishuWebhookManager:
                 measure=self.sender._content_wire_size,
             )
             total = len(segments)
-            if total != page_guess:
+            # 缩小预算可能改变 Markdown 拆分方式并减少页数；更宽的预留仍然安全。
+            if total > page_guess:
                 page_guess = total
                 continue
             plans = []
@@ -427,21 +434,30 @@ class _FeishuWebhookManager:
                 if "<at user_id=\"all\">" not in " ".join(at_tags):
                     at_tags.append("<at user_id=\"all\">所有人</at>")
             else:
-                at_tags.append(f"<at user_id=\"{user_id}\"></at>")
+                at_tags.append(f'<at user_id="{escape(str(user_id), quote=True)}"></at>')
 
         if at_tags:
             return " ".join(at_tags) + " " + content
 
         return content
 
-    def stop(self):
-        """停止管理器"""
-        self.logger.info(
-            f"Stopping FeishuWebhookManager "
-            f"(webhook_id={webhook_identity(self.webhook_url)})"
-        )
-        self._stop_flag.set()
-        self.worker_thread.join(timeout=5)
+    def _begin_stop(self):
+        with self._lock:
+            if not self._stop_flag.is_set():
+                self._stop_flag.set()
+                self.message_queue.put(None)  # 排在所有已接受的消息后面
+
+    def stop(self, timeout: float = _DRAIN_TIMEOUT):
+        """停止接收新消息，在超时后冻结未完成的结果。"""
+        self._begin_stop()
+        self.worker_thread.join(timeout=timeout)
+        with self._lock:
+            for result in self._pending_results:
+                if not result.wait(0):
+                    result.mark_failed(
+                        f"Worker stopped before message completed ({result.segment_count} segments sent)"
+                    )
+            self._pending_results.clear()
 
 
 __all__ = ["FeishuNotifier", "FeishuMessage"]

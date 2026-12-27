@@ -1,6 +1,7 @@
 import pytest
 
 from wecom_notifier.content_moderator import ContentModerator
+from wecom_notifier.core.logger import get_logger
 from wecom_notifier.sensitive_word_loader import SensitiveWordLoader
 
 
@@ -79,3 +80,43 @@ def test_block_alert_template_word_in_list_also_masks_preview(make_moderator):
     assert alert.endswith("原始内容预览: [内容已脱敏]")
     assert "敏X感" not in alert
     assert alert.count("敏感") == 1
+
+
+def test_pinyin_reverse_merges_overlaps_and_masks_unchanged_spans(monkeypatch):
+    words = ["8964", "SOS", "Level", "㐀", "!?", "abc", "bcd", "中国"]
+    monkeypatch.setattr(SensitiveWordLoader, "load", lambda self: words)
+    moderator = ContentModerator({"strategy": "pinyin_reverse", "log_sensitive_messages": False})
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append(event.record["message"]))
+    try:
+        output = moderator.moderate("8964 SOS Level 㐀 !? abc XabcdY 中国")
+        unchanged = moderator.moderate("SOS")
+    finally:
+        logger.remove(sink)
+    assert output == "[敏感词] [敏感词] [敏感词] [敏感词] [敏感词] cba XdcbaY gz"
+    assert unchanged == "[敏感词]"
+    assert moderator.filter.detect(output) == []
+    assert [message for message in logs if message.startswith("Reversed")] == [
+        "Reversed 3 sensitive span(s); replaced 5 fallback span(s)",
+        "Reversed 0 sensitive span(s); replaced 1 fallback span(s)",
+    ]
+
+
+def test_pinyin_reverse_masks_overlaps_when_any_original_hit_survives(monkeypatch):
+    words = ["ab", "b8964", "8964", "babc", "xyz"]
+    monkeypatch.setattr(SensitiveWordLoader, "load", lambda self: words)
+    moderator = ContentModerator({"strategy": "pinyin_reverse", "log_sensitive_messages": False})
+    logs = []
+    logger = get_logger()
+    sink = logger.add(lambda event: logs.append(event.record["message"]))
+    try:
+        # b8964 joins ab and 8964 into one overlapping interval; ABaBC still contains ab after reversal.
+        output = moderator.moderate("AB8964 ABaBC xyz")
+    finally:
+        logger.remove(sink)
+    assert output == "[敏感词] [敏感词] zyx"
+    assert moderator.filter.detect(output) == []
+    assert [message for message in logs if message.startswith("Reversed")] == [
+        "Reversed 1 sensitive span(s); replaced 2 fallback span(s)",
+    ]

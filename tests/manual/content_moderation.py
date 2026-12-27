@@ -6,11 +6,13 @@
 2. replace - 替换为[敏感词]
 3. pinyin_reverse - 拼音/字母倒置
 """
+import os
 import time
 from wecom_notifier import WeComNotifier
 
-# 测试配置
-WEBHOOK_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=5df8967d-0180-435f-ac18-12ada9d40256"
+WEBHOOK_URL = os.getenv("WECOM_TEST_WEBHOOK_URL", "").strip()
+if not WEBHOOK_URL:
+    raise SystemExit("请通过 WECOM_TEST_WEBHOOK_URL 配置专用企微测试群 webhook URL。")
 SENSITIVE_WORD_URL = "https://raw.githubusercontent.com/konsheng/Sensitive-lexicon/refs/heads/main/Vocabulary/%E6%96%B0%E6%80%9D%E6%83%B3%E5%90%AF%E8%92%99.txt"
 
 
@@ -172,7 +174,6 @@ def test_disabled_moderation():
 def main():
     """主测试函数"""
     print("开始内容审核功能测试...")
-    print(f"Webhook URL: {WEBHOOK_URL}")
     print(f"敏感词URL: {SENSITIVE_WORD_URL}")
 
     try:

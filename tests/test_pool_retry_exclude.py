@@ -1,3 +1,4 @@
+import functools
 import json
 from unittest.mock import Mock
 
@@ -5,6 +6,7 @@ import pytest
 import requests
 
 from wecom_notifier.core.models import SegmentInfo
+from wecom_notifier.platforms.wecom import notifier as wecom_notifier_module
 from wecom_notifier.platforms.wecom.models import Message
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
 from wecom_notifier.platforms.wecom.pool import WeComWebhookPool
@@ -80,6 +82,11 @@ def test_public_pool_retry_posts_each_page_to_a_url_at_most_once(
         return Mock(status_code=200, json=Mock(return_value={"errcode": errcode}))
 
     monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(
+        wecom_notifier_module,
+        "Message",
+        functools.partial(Message, segment_interval=0),
+    )
     # A wins the initial quota tie; both A resources share the quota spent on page 1.
     with WeComNotifier(max_retries=0) as notifier:
         result = notifier.send_text(urls, first + second)

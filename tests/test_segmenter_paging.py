@@ -7,6 +7,58 @@ import pytest
 from wecom_notifier.core.segmenter import MessageSegmenter
 
 
+@pytest.mark.parametrize("remaining", [1, 2])
+def test_markdown_prefix_does_not_validate_later_characters_against_remainder(remaining):
+    original = "x" * (64 - len("(Page 1/2)\n") - remaining - 1) + "\na中" + "b中" * 30
+    pages = segment_markdown_with_deadline(original, 64)
+    assert_numbered_pages(pages, 64, original)
+    assert pages[0]["content"].endswith("\na")
+
+
+@pytest.mark.parametrize("remaining", [1, 2])
+def test_first_code_page_can_take_ascii_prefix_before_wide_character(remaining):
+    budget = 80
+    opening, closing = "```text\n", "```\n"
+    body = "a中" + "b中" * 40 + "\n"
+    room = budget - len("(Page 1/2)\n" + opening + "\n" + closing) - remaining
+    prefix = "x" * (room - 1) + "\n"
+    pages = segment_markdown_with_deadline(prefix + opening + body + closing, budget)
+    recovered = []
+    for index, page in enumerate(pages, 1):
+        marker = f"(Page {index}/{len(pages)})\n"
+        head = marker + (prefix if index == 1 else "") + opening
+        assert len(page["content"].encode("utf-8")) <= budget
+        assert page["content"].startswith(head)
+        assert page["content"].endswith("\n" + closing)
+        recovered.append(page["content"][len(head):-len("\n" + closing)])
+    assert recovered[0] == "a"
+    assert "".join(recovered) == body
+
+
+@pytest.mark.parametrize("inline", ["```inline``` note", "    ```text", "\t~~~text"])
+def test_false_opening_fence_is_only_emitted_once(inline):
+    marker = "~~~" if "~" in inline else "```"
+    original = inline + "\r\n" + "text " * 50 + "\r\n" + marker + "\r\n"
+    pages = segment_markdown_with_deadline(original, 80)
+    assert_numbered_pages(pages, 80, original)
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+def test_fences_pair_using_indent_marker_length_and_line_ending(newline):
+    opening, closing = "   ````text" + newline, "  `````\t " + newline
+    body = newline.join(["    ````", "```", "~~~~", "```` not a closer", "code " * 40, ""])
+    pages = segment_markdown_with_deadline(opening + body + closing, 96)
+    recovered = []
+    assert len(pages) > 1
+    for index, page in enumerate(pages, 1):
+        head = f"(Page {index}/{len(pages)})\n" + opening
+        assert len(page["content"].encode("utf-8")) <= 96
+        assert page["content"].startswith(head)
+        assert page["content"].endswith(newline + closing)
+        recovered.append(page["content"][len(head):-len(newline + closing)])
+    assert "".join(recovered) == body
+
+
 def markdown_link(byte_count):
     prefix, suffix = "[link](https://example.com/", ")"
     return prefix + "a" * (byte_count - len(prefix + suffix)) + suffix

@@ -9,6 +9,7 @@ import subprocess
 from collections import deque
 from contextlib import ExitStack
 from http.client import HTTPResponse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import socket, socketpair
 from threading import Event, Thread
 from time import monotonic
@@ -389,3 +390,62 @@ def test_publish_workflow_passes_version_and_artifact_directory(tmp_path):
         b"scripts/verify_pypi_release.py", VERSION.encode(),
         os.fsencode(runner_temp / "wecom-notifier-dist"), b"",
     ]
+
+
+@pytest.mark.parametrize(("codes", "failure"), [
+    ({"/ok": 0, "/rejected": 40058}, None),
+    ({"/ok": 40058}, r"/ok expected is_success\(\)=True"),
+    ({"/ok": 0, "/rejected": 0}, r"/rejected expected is_success\(\)=False"),
+], ids=["correct-business-codes", "success-rejected", "rejection-accepted"])
+def test_consumer_smoke_checks_real_child_posts_and_business_codes(monkeypatch, codes, failure):
+    from wecom_notifier import WeComNotifier
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    posts, requests = [], []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append(payload)
+            requests.append((self.path, payload))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"errcode": codes[self.path]}).encode())
+
+    verify = runpy.run_path(str(SCRIPT))["verify_notifications"]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with WeComNotifier(max_retries=0, retry_delay=0) as notifier:
+                args = (notifier, f"http://127.0.0.1:{server.server_port}", posts)
+                if failure is None:
+                    verify(*args)
+                else:
+                    with pytest.raises(SystemExit, match=rf"^PYPI-SMOKE-FAILED: {failure}$") as error:
+                        verify(*args)
+                    assert error.value.code != 0
+        finally:
+            server.shutdown()
+            thread.join()
+
+    payload = {"msgtype": "text", "text": {"content": "PyPI consumer check"}}
+    assert requests == [(path, payload) for path in codes]
+
+
+def test_publish_workflow_runs_the_same_consumer_before_and_after_upload():
+    workflow = (ROOT / ".github/workflows/publish.yml").read_text()
+    build, publish = workflow.split("\n  publish:\n", 1)
+    assert "    needs: build\n" in publish
+    wheel_smoke, _ = build.split("      - name: Upload the verified distributions", 1)
+    wheel_smoke = wheel_smoke.split("      - name: Verify the built wheel as an installed consumer", 1)[1]
+    assert '"$RUNNER_TEMP/wecom-notifier-dist/wecom_notifier-${RELEASE_VERSION}-py3-none-any.whl"' in wheel_smoke
+    after_upload = publish.split("      - name: Publish with PyPI Trusted Publishing", 1)[1]
+    pypi_install, pypi_smoke = after_upload.split("      - name: Verify the published wheel as an installed consumer", 1)
+    assert '--index-url https://pypi.org/simple' in pypi_install
+    assert '"wecom-notifier==$RELEASE_VERSION"' in pypi_install
+    for smoke in (wheel_smoke, pypi_smoke):
+        assert 'cd "$RUNNER_TEMP"' in smoke
+        assert 'env -u PYTHONPATH NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost' in smoke
+        assert '"$GITHUB_WORKSPACE/scripts/verify_pypi_release.py" "$RELEASE_VERSION" --consumer' in smoke

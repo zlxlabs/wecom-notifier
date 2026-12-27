@@ -130,73 +130,46 @@ class WebhookManager:
         abort_scope = getattr(type(native_sender), "abort_scope", None)
         if abort_scope is None:
             return self._process_message_body(message, result)
-        with abort_scope(native_sender, lambda: result.wait(0)):
+        with abort_scope(native_sender, lambda: result.wait(0)), native_sender._delivery_scope(
+            self.rate_limiter, result.wait
+        ):
             return self._process_message_body(message, result)
 
     def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} (type={message.msg_type})")
 
-        # 分段：本地不可能计划在首次 HTTP 前失败，并反映到 SendResult。
+        content = message.content
+        if (message.msg_type != MSG_TYPE_IMAGE and
+                self.content_moderator and self.content_moderator.enabled):
+            content = self.content_moderator.moderate(
+                content=content, message_id=message.id, msg_type=message.msg_type
+            )
+            if content is None:
+                self.logger.warning(f"Message {message.id} blocked by content moderator")
+                if result.wait(0):
+                    return None
+                alert_msg = self.content_moderator.create_block_alert(message.content, message.id)
+                if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
+                    return "Stopped while waiting for webhook quota"
+                if result.wait(0):
+                    return None
+                self.sender.send_text(self.webhook_url, alert_msg)
+                return "Content blocked by moderator"
+
+        # 仅对最终正文分段；不可行计划在首次 HTTP 前反映到 SendResult。
         try:
-            segments = self._get_segments(message)
+            segments = self._get_segments(message, content)
         except MessageSegmentOversizeError as error:
             return str(error)
         total_segments = len(segments)
-
         self.logger.debug(f"Message {message.id} split into {total_segments} segments")
-
-        # 审核分段（如果启用）
-        if self.content_moderator and self.content_moderator.enabled:
-            moderated_segments = []
-            for segment in segments:
-                # 跳过图片类型的审核
-                if message.msg_type == MSG_TYPE_IMAGE:
-                    moderated_segments.append(segment)
-                    continue
-
-                # 审核原有分段的用户正文；仅排除由分段元数据确认的系统页码。
-                review_content = self.segmenter._review_content(segment)
-                moderated_content = self.content_moderator.moderate(
-                    content=review_content,
-                    message_id=message.id,
-                    msg_type=message.msg_type
-                )
-
-                if moderated_content is None:
-                    # 被拒绝，发送敏感词提示
-                    self.logger.warning(f"Message {message.id} blocked by content moderator")
-                    alert_msg = self.content_moderator.create_block_alert(review_content, message.id)
-
-                    # 发送提示消息
-                    self.rate_limiter.acquire()
-                    if result.wait(0):
-                        return None
-                    self.sender.send_text(self.webhook_url, alert_msg)
-
-                    return "Content blocked by moderator"
-
-                # 使用审核后的内容
-                moderated_segment = SegmentInfo(
-                    content=moderated_content,
-                    is_first=segment.is_first,
-                    is_last=segment.is_last,
-                    page_number=None,
-                    total_pages=None
-                )
-                moderated_segments.append(moderated_segment)
-
-            try:
-                segments = self._resegment_moderated(message, moderated_segments)
-            except MessageSegmentOversizeError as error:
-                return str(error)
-            total_segments = len(segments)
 
         # 发送每个分段
         for i, segment in enumerate(segments):
             if result.wait(0):
                 return None
-            # 频率控制
-            self.rate_limiter.acquire()
+            if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
+                return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None
 
@@ -226,7 +199,8 @@ class WebhookManager:
         if message.needs_mention_all_workaround():
             self.logger.debug(f"Sending @all workaround for message {message.id}")
 
-            self.rate_limiter.acquire()
+            if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
+                return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None
             success, error = self.sender.send_mention_all(self.webhook_url)
@@ -242,22 +216,13 @@ class WebhookManager:
         self.logger.info(f"Message {message.id} sent successfully ({total_segments} segments)")
         return None
 
-    def _get_segments(self, message: Message):
-        """
-        获取消息分段
-
-        Args:
-            message: 消息对象
-
-        Returns:
-            List[SegmentInfo]: 分段列表
-        """
-        # 对于图片类型，不需要分段
+    def _get_segments(self, message: Message, content):
+        """按消息类型分段最终正文；图片原样传递。"""
         if message.msg_type == MSG_TYPE_IMAGE:
-            return [SegmentInfo(message.content, is_first=True, is_last=True)]
+            return [SegmentInfo(content, is_first=True, is_last=True)]
 
         return self.segmenter._segment_bounded(
-            message.content,
+            content,
             message.msg_type,
             self._segment_budget(message.msg_type),
         )
@@ -265,15 +230,6 @@ class WebhookManager:
     @staticmethod
     def _segment_budget(msg_type: str) -> int:
         return _MAX_BYTES_PER_TEXT if msg_type == MSG_TYPE_TEXT else MAX_BYTES_PER_MESSAGE
-
-    def _resegment_moderated(self, message: Message, segments):
-        if message.msg_type == MSG_TYPE_IMAGE:
-            return segments
-        return self.segmenter._segment_reviewed(
-            segments,
-            message.msg_type,
-            self._segment_budget(message.msg_type),
-        )
 
     def _send_segment(self, message: Message, content: str, segment_index: int) -> tuple:
         """

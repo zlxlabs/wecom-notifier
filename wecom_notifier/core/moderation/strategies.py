@@ -7,13 +7,27 @@
 3. PinyinReverseStrategy - 拼音/字母倒置
 """
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from ..logger import get_logger
 from .filter import SensitiveWordMatch
 
 # 模块级别的 logger
 logger = get_logger()
+_DEFAULT_REPLACEMENT = "[敏感词]"
+
+
+def _merge_overlaps(matches: List[SensitiveWordMatch]) -> List[Tuple[int, int, Set[str]]]:
+    merged = []
+    for match in sorted(matches, key=lambda match: match.start_pos):
+        start, end = match.start_pos, match.end_pos
+        if merged and start < merged[-1][1]:
+            previous_start, previous_end, words = merged[-1]
+            words.add(match.word)
+            merged[-1] = (previous_start, max(previous_end, end), words)
+        else:
+            merged.append((start, end, {match.word}))
+    return merged
 
 
 class ModerationStrategy(ABC):
@@ -65,7 +79,7 @@ class ReplaceStrategy(ModerationStrategy):
     将敏感词替换为固定字符串 [敏感词]
     """
 
-    def __init__(self, replacement: str = "[敏感词]"):
+    def __init__(self, replacement: str = _DEFAULT_REPLACEMENT):
         """
         Args:
             replacement: 替换字符串（默认"[敏感词]"）
@@ -86,18 +100,9 @@ class ReplaceStrategy(ModerationStrategy):
         if not matches:
             return content
 
-        spans = sorted((match.start_pos, match.end_pos) for match in matches)
-        merged = []
-        for start, end in spans:
-            if merged and start < merged[-1][1]:
-                previous_start, previous_end = merged[-1]
-                merged[-1] = (previous_start, max(previous_end, end))
-            else:
-                merged.append((start, end))
-
         parts = []
         cursor = 0
-        for start, end in merged:
+        for start, end, _ in _merge_overlaps(matches):
             parts.extend((content[cursor:start], self.replacement))
             cursor = end
         parts.append(content[cursor:])
@@ -112,7 +117,7 @@ class PinyinReverseStrategy(ModerationStrategy):
 
     - 中文：提取拼音首字母倒置
     - 英文：整个单词字母倒置
-    - 数字/特殊字符：保持原样
+    - 倒置后不变或仍包含任意原命中词（忽略大小写）：替换为[敏感词]
     """
 
     def apply(self, content: str, matches: List[SensitiveWordMatch]) -> Optional[str]:
@@ -129,22 +134,23 @@ class PinyinReverseStrategy(ModerationStrategy):
         if not matches:
             return content
 
-        # 按位置从后往前排序，避免替换时位置偏移
-        sorted_matches = sorted(matches, key=lambda m: m.start_pos, reverse=True)
+        parts = []
+        cursor = reversed_count = replaced_count = 0
+        for start, end, words in _merge_overlaps(matches):
+            original_word = content[start:end]
+            updated = self._reverse_word(original_word)
+            folded = updated.casefold()
+            if folded == original_word.casefold() or any(word.casefold() in folded for word in words):
+                updated = _DEFAULT_REPLACEMENT
+                replaced_count += 1
+            else:
+                reversed_count += 1
+            parts.extend((content[cursor:start], updated))
+            cursor = end
+        parts.append(content[cursor:])
 
-        result = content
-        for match in sorted_matches:
-            original_word = content[match.start_pos:match.end_pos]
-            reversed_word = self._reverse_word(original_word)
-
-            result = (
-                result[:match.start_pos] +
-                reversed_word +
-                result[match.end_pos:]
-            )
-
-        logger.info(f"Reversed {len(matches)} sensitive word(s)")
-        return result
+        logger.info(f"Reversed {reversed_count} sensitive span(s); replaced {replaced_count} fallback span(s)")
+        return "".join(parts)
 
     def _reverse_word(self, word: str) -> str:
         """
@@ -262,7 +268,7 @@ def create_strategy(strategy_name: str, **kwargs) -> ModerationStrategy:
     if strategy_name == "block":
         return BlockStrategy()
     elif strategy_name == "replace":
-        replacement = kwargs.get("replacement", "[敏感词]")
+        replacement = kwargs.get("replacement", _DEFAULT_REPLACEMENT)
         return ReplaceStrategy(replacement)
     elif strategy_name == "pinyin_reverse":
         return PinyinReverseStrategy()

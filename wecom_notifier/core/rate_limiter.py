@@ -26,104 +26,62 @@ class RateLimiter:
         self.time_window = time_window
         self.timestamps = deque()
         self.lock = threading.Lock()
-        self.lockout_until = 0.0  # 服务端频控锁定期（时间戳）
+        self.lockout_until = 0.0  # 单调时钟上的服务端解锁时刻
 
-    def acquire(self) -> None:
-        """
-        获取一个请求配额，如果超过限制则阻塞等待
-
-        这个方法是线程安全的，会考虑：
-        1. 本地频率限制（滑动窗口）
-        2. 服务端频控锁定期（如果服务端返回过频控错误）
-        """
+    def acquire(self, *, wait_for_result=None, blocking=True):
+        """获取配额；不等待或消息已终态时返回 False，成功照常返回 None。"""
         while True:
             with self.lock:
-                now = time.time()
-
-                # 检查是否处于服务端频控锁定期
-                if now < self.lockout_until:
-                    lockout_remaining = self.lockout_until - now
-                    # 在锁外等待
-                else:
-                    lockout_remaining = 0
-
-            # 如果处于锁定期，先等待锁定期结束
-            if lockout_remaining > 0:
-                time.sleep(lockout_remaining)
-                continue
-
-            with self.lock:
-                now = time.time()
-
-                # 清理过期的时间戳
-                self._clean_expired_timestamps(now)
-
-                # 如果还有配额，直接使用
-                if len(self.timestamps) < self.max_count:
+                now = time.monotonic()
+                delay = self._wait_time_locked(now)
+                if delay == 0:
                     self.timestamps.append(now)
                     return
 
-                # 达到限制，计算需要等待的时间
-                oldest_timestamp = self.timestamps[0]
-                sleep_time = self.time_window - (now - oldest_timestamp) + 0.1  # 额外加0.1秒确保安全
+            if not blocking:
+                return False
+            if wait_for_result is None:
+                time.sleep(delay)
+            elif wait_for_result(delay):
+                return False
 
-            # 在锁外等待（避免阻塞其他线程）
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-            # 循环重试
+    def try_acquire(self) -> bool:
+        """原子地尝试占用配额，不等待。"""
+        return self.acquire(blocking=False) is not False
 
     def _clean_expired_timestamps(self, now: float) -> None:
-        """
-        清理过期的时间戳
-
-        Args:
-            now: 当前时间戳
-        """
-        while self.timestamps and now - self.timestamps[0] > self.time_window:
+        while self.timestamps and now >= self.timestamps[0] + self.time_window:
             self.timestamps.popleft()
 
-    def get_available_count(self) -> int:
-        """
-        获取当前可用的请求配额数量
+    def _wait_time_locked(self, now: float) -> float:
+        self._clean_expired_timestamps(now)
+        quota_ready = self.timestamps[0] + self.time_window if len(self.timestamps) >= self.max_count else now
+        return max(0.0, max(quota_ready, self.lockout_until) - now)
 
-        Returns:
-            int: 可用配额数
-        """
+    def get_wait_time(self) -> float:
+        """返回本地配额及服务端锁定都允许发送前的剩余秒数。"""
         with self.lock:
-            now = time.time()
+            return self._wait_time_locked(time.monotonic())
+
+    def get_server_lockout_remaining(self) -> float:
+        """只查询服务端锁定的剩余秒数，不包含本地配额等待。"""
+        with self.lock:
+            return max(0.0, self.lockout_until - time.monotonic())
+
+    def get_available_count(self) -> int:
+        """返回当前可用的请求配额数量。"""
+        with self.lock:
+            now = time.monotonic()
             self._clean_expired_timestamps(now)
-            return self.max_count - len(self.timestamps)
+            return 0 if now < self.lockout_until else self.max_count - len(self.timestamps)
 
     def get_next_available_time(self) -> float:
-        """
-        获取下次有配额可用的时间戳
-
-        Returns:
-            float: 下次可用的时间戳（如果当前有配额则返回当前时间）
-        """
-        with self.lock:
-            now = time.time()
-            self._clean_expired_timestamps(now)
-
-            # 如果当前有配额，立即可用
-            if len(self.timestamps) < self.max_count:
-                return now
-
-            # 否则，等最老的时间戳过期
-            oldest_timestamp = self.timestamps[0]
-            return oldest_timestamp + self.time_window
+        """返回下次可用的 Unix 墙钟时间戳；调度请使用 get_wait_time。"""
+        return time.time() + self.get_wait_time()
 
     def is_available_now(self) -> bool:
-        """
-        检查当前是否有可用配额（不考虑服务端锁定期）
-
-        Returns:
-            bool: 是否有可用配额
-        """
-        with self.lock:
-            now = time.time()
-            self._clean_expired_timestamps(now)
-            return len(self.timestamps) < self.max_count
+        """检查当前是否可发，包含服务端锁定。"""
+        return self.get_available_count() > 0
 
     def mark_server_rate_limited(self, lockout_duration: int = None) -> None:
         """
@@ -139,11 +97,7 @@ class RateLimiter:
             lockout_duration = self.time_window
 
         with self.lock:
-            now = time.time()
-            self.lockout_until = now + lockout_duration
-            # 清空本地时间戳记录，因为它们可能不准确
-            # （服务端的频控可能是由其他程序触发的）
-            self.timestamps.clear()
+            self.lockout_until = max(self.lockout_until, time.monotonic() + lockout_duration)
 
     def reset(self) -> None:
         """重置限制器"""
@@ -152,11 +106,7 @@ class RateLimiter:
             self.lockout_until = 0.0
 
     def __repr__(self):
-        with self.lock:
-            available = self.max_count - len(self.timestamps)
-            now = time.time()
-            is_locked = now < self.lockout_until
-            lockout_remaining = max(0, self.lockout_until - now)
-
-        status = f"LOCKED({lockout_remaining:.1f}s)" if is_locked else "OK"
+        lockout_remaining = self.get_server_lockout_remaining()
+        available = self.get_available_count()
+        status = f"LOCKED({lockout_remaining:.1f}s)" if lockout_remaining else "OK"
         return f"<RateLimiter max={self.max_count} window={self.time_window}s available={available} status={status}>"

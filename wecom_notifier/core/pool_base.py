@@ -174,28 +174,31 @@ class WebhookPoolBase(ABC):
     def _process_message_body(self, message: Message, result: SendResult) -> Optional[str]:
         self.logger.info(f"Processing message {message.id} in pool (type={message.msg_type})")
 
-        # 1. 分段：本地不可行计划在任何发送前显式失败。
+        # 先审核整条原文；跨硬切点的命中不能交给分段审核。
+        if (self.content_moderator and
+            self.content_moderator.enabled and
+            not self.should_skip_moderation(message.msg_type)):
+            content = self.content_moderator.moderate(
+                content=message.content, message_id=message.id, msg_type=message.msg_type
+            )
+            if content is None:
+                self.logger.warning(f"Message {message.id} blocked by content moderator in pool")
+                if not result.wait(0):
+                    self._send_block_alert(message, SegmentInfo(message.content, True, True), result)
+                return "Content blocked by moderator"
+            if content != message.content:
+                from copy import copy
+
+                message = copy(message)
+                message.content = content
+
+        # 本地不可行计划在任何发送前显式失败。
         try:
             segments = self._get_segments(message)
         except MessageSegmentOversizeError as error:
             return str(error)
         total_segments = len(segments)
-
         self.logger.debug(f"Message {message.id} split into {total_segments} segments")
-
-        # 2. 审核（如果启用且不跳过）
-        if (self.content_moderator and
-            self.content_moderator.enabled and
-            not self.should_skip_moderation(message.msg_type)):
-
-            try:
-                moderated_result = self._moderate_segments(message, segments, result)
-            except MessageSegmentOversizeError as error:
-                return str(error)
-            if moderated_result is None:
-                return "Content blocked by moderator"
-            segments = moderated_result
-            total_segments = len(segments)
 
         # 记录使用的 webhooks
         used_webhooks: Set[str] = set()
@@ -204,56 +207,13 @@ class WebhookPoolBase(ABC):
         for i, segment in enumerate(segments):
             if result.wait(0):
                 return None
-            # 选择最佳 webhook
-            try:
-                webhook = self._select_best_webhook()
-            except AllWebhooksUnavailableError as e:
-                self.logger.error(f"All webhooks unavailable for message {message.id}")
-                return str(e)
-
-            # 频率控制
-            webhook.rate_limiter.acquire()
-
-            # 转换消息参数
-            msg_type, content, metadata = self._prepare_segment_params(
-                message, segment, i
+            msg_type, content, metadata = self._prepare_segment_params(message, segment, i)
+            url, error = self._send_with_failover(
+                lambda url: self.sender.send(url, msg_type, content, metadata)
             )
-
-            # 发送
-            if result.wait(0):
-                return None
-            success, error = self.sender.send(webhook.url, msg_type, content, metadata)
-
-            if success:
-                webhook.mark_success()
-                used_webhooks.add(webhook.url)
-                self.logger.debug(
-                    f"Segment {i + 1}/{total_segments} sent via "
-                    f"webhook_id={webhook_identity(webhook.url)} "
-                    f"for message {message.id}"
-                )
-            else:
-                webhook.mark_failure()
-                safe_error = error or "send failed"
-                self.logger.warning(
-                    f"Segment {i + 1}/{total_segments} failed via "
-                    f"webhook_id={webhook_identity(webhook.url)}: {safe_error}"
-                )
-
-                # 重试：尝试其他 webhook
-                if result.wait(0):
-                    return None
-                retry_webhook_url = self._retry_segment(
-                    result, i, msg_type, content, metadata, {webhook.url}
-                )
-
-                if retry_webhook_url is None:
-                    self.logger.error(
-                        f"Segment {i + 1}/{total_segments} failed on all webhooks "
-                        f"for message {message.id}"
-                    )
-                    return f"Segment {i + 1}/{total_segments} failed on all webhooks: {safe_error}"
-                used_webhooks.add(retry_webhook_url)
+            if url is None:
+                return f"Segment {i + 1}/{total_segments} {error}"
+            used_webhooks.add(url)
 
             # 分段间延迟
             if i < total_segments - 1:
@@ -355,18 +315,15 @@ class WebhookPoolBase(ABC):
         )
 
         try:
-            webhook = self._select_best_webhook()
-            webhook.rate_limiter.acquire()
-
-            # 使用转换器准备文本消息
             msg_type, content, metadata = self.converter.prepare_send_params(
-                msg_type="text",
-                content=alert_msg,
-                message_metadata={}
+                msg_type="text", content=alert_msg, message_metadata={}
             )
-            if result.wait(0):
-                return
-            self.sender.send(webhook.url, msg_type, content, metadata)
+            if not result.wait(0):
+                _, error = self._send_with_failover(
+                    lambda url: self.sender.send(url, msg_type, content, metadata)
+                )
+                if error:
+                    self.logger.error(f"Failed to send block alert: {error}")
         except Exception as e:
             self.logger.error(
                 f"Failed to send block alert ({type(e).__name__})"
@@ -409,95 +366,96 @@ class WebhookPoolBase(ABC):
 
         return metadata
 
-    def _retry_segment(
-        self,
-        result: SendResult,
-        segment_index: int,
-        msg_type: str,
-        content: Any,
-        metadata: dict,
-        exclude_webhooks: Set[str]
-    ) -> Optional[str]:
-        """尝试其他可用的 webhook，返回成功发送的 URL，失败时返回 None。"""
-        available = [
-            w for w in self.resources
-            if w.is_available() and w.url not in exclude_webhooks
-        ]
+    _rate_limit_max_retries = 0
 
-        if not available:
-            return None
+    def _send_attempt(self, webhook, send):
+        """平台可返回传输层归因；无归因时按普通可换址故障处理。"""
+        success, error = send(webhook.url)
+        return success, error, None
 
-        available.sort(key=lambda w: w.get_priority_score(), reverse=True)
-
-        for webhook in available:
-            if result.wait(0):
-                return None
-            if webhook.url in exclude_webhooks:
+    def _send_with_failover(self, send):
+        """发送一次逻辑消息（正文分段或附加通知），按错误归因选路。"""
+        attempted, failed = set(), set()
+        retries = self._rate_limit_max_retries
+        rate_limited = False
+        first_error = None
+        candidates = self.resources
+        wait = True
+        result = self._active_result
+        assert result is not None  # 发送与附加通知都在当前消息的调度作用域内。
+        while not result.wait(0):
+            try:
+                webhook = self._select_best_webhook(result, candidates, wait=wait)
+            except AllWebhooksUnavailableError as error:
+                return None, str(error)
+            if webhook is None:
+                candidates = [w for w in self.resources if w.url not in failed]
+                if not (rate_limited and retries > 0 and candidates):
+                    return None, f"failed on all webhooks: {first_error}"
+                retries -= 1
+                wait = True
                 continue
-            webhook.rate_limiter.acquire()
-            if result.wait(0):
-                return None
-            success, error = self.sender.send(webhook.url, msg_type, content, metadata)
-
+            if self._should_abort_current_message():
+                break
+            success, error, kind = self._send_attempt(webhook, send)
             if success:
                 webhook.mark_success()
-                self.logger.info(
-                    f"Segment {segment_index} retry succeeded via "
-                    f"webhook_id={webhook_identity(webhook.url)}"
-                )
-                return webhook.url
+                return webhook.url, None
+            if self._should_abort_current_message():
+                break
+            safe_error = error or "send failed"
+            identity = webhook_identity(webhook.url)
+            if kind == "content":
+                self.logger.warning(f"POOL-CONTENT-ERROR-FASTFAIL webhook_id={identity}: {safe_error}")
+                return None, f"rejected: {safe_error}"
+
+            self.logger.warning(f"Send failed via webhook_id={identity}: {safe_error}")
+            first_error = first_error or safe_error
+            attempted.add(webhook.url)
+            if kind == "rate_limit":
+                rate_limited = True  # 传输层已锁定配额，不累加故障次数。
             else:
-                exclude_webhooks.add(webhook.url)
                 webhook.mark_failure()
-                self.logger.warning(
-                    f"Segment {segment_index} retry failed via "
-                    f"webhook_id={webhook_identity(webhook.url)}"
-                )
+                failed.add(webhook.url)
 
-        return None
+            candidates = [w for w in self.resources if w.url not in attempted]
+            wait = False
 
-    def _select_best_webhook(self) -> "WebhookResource":
-        """
-        选择最佳 webhook（最空闲优先策略）
+        return None, "stopped while waiting for webhook"
 
-        Raises:
-            AllWebhooksUnavailableError: 所有 webhook 都不可用
-        """
-        available = [w for w in self.resources if w.is_available()]
+    @staticmethod
+    def _quota_wait(limiter) -> float:
+        relative_wait = getattr(limiter, "get_wait_time", None)
+        if relative_wait is not None:
+            return relative_wait()
+        if limiter.get_available_count() > 0:
+            return 0.0
+        next_available = getattr(limiter, "get_next_available_time", None)
+        if next_available is not None:
+            return max(0.01, next_available() - time.time())
+        # 旧协议未声明下一次可用时刻；轮询计数，不在不可用时阻塞调用 acquire()。
+        return 0.05
 
-        if not available:
-            min_cooldown = min(w.get_cooldown_remaining() for w in self.resources)
-
-            if min_cooldown > 0:
-                self.logger.warning(
-                    f"All webhooks in cooldown, waiting {min_cooldown:.1f}s for recovery"
-                )
-                time.sleep(min_cooldown + 0.1)
-
-                available = [w for w in self.resources if w.is_available()]
-
-            if not available:
-                raise AllWebhooksUnavailableError(
-                    "All webhooks are unavailable after waiting"
-                )
-
-        best = max(available, key=lambda w: w.get_priority_score())
-
-        if best.rate_limiter.get_available_count() == 0:
-            next_times = [
-                (w, w.rate_limiter.get_next_available_time())
-                for w in available
-            ]
-            soonest = min(next_times, key=lambda x: x[1])
-            wait_time = soonest[1] - time.time()
-
-            if wait_time > 0:
-                self.logger.debug(f"Waiting {wait_time:.1f}s for webhook quota")
-                time.sleep(wait_time)
-
-            return soonest[0]
-
-        return best
+    def _select_best_webhook(self, result: SendResult, resources=None, *, wait=True) -> Optional["WebhookResource"]:
+        """选择并占用配额；已接受消息只在结果进入终态后取消等待。"""
+        resources = self.resources if resources is None else resources
+        while not result.wait(0):
+            ready = [w for w in resources if w.is_available() and w.rate_limiter.get_available_count() > 0]
+            for webhook in sorted(ready, key=lambda w: w.get_priority_score(), reverse=True):
+                limiter = webhook.rate_limiter
+                # 原子占位可避免共享配额选路快照失效；旧协议只保证无参数的 acquire()。
+                try_acquire = getattr(type(limiter), "try_acquire", None)
+                if try_acquire is None:
+                    limiter.acquire()
+                    return webhook
+                if try_acquire(limiter):
+                    return webhook
+            if not wait:
+                return None
+            delay = min(max(w.get_cooldown_remaining(), self._quota_wait(w.rate_limiter)) for w in resources)
+            if delay > 0 and result.wait(delay):
+                break
+        raise AllWebhooksUnavailableError("Stopped while waiting for available webhook")
 
     def stop(self):
         """停止池"""

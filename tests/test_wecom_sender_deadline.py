@@ -1,4 +1,5 @@
 import ctypes
+import functools
 import gc
 import json
 import os
@@ -54,7 +55,9 @@ def webhook(monkeypatch, request, tmp_path):
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert, key)
             server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=functools.partial(server.serve_forever, poll_interval=0.02), daemon=True,
+        )
         thread.start()
         host = f"localhost:{server.server_port}"
         path = "/webhook?key=local-fake"
@@ -115,9 +118,24 @@ if sys.argv[0] == "-m":
             ctypes.CDLL(None).pause()  # 模拟释放 GIL 后阻塞在 libc 的解析调用
         if first and mode == "exit":
             os._exit(7)
+        if host == "failover.localhost" and (mode == "exit-always" or (first and mode == "exit-on-reuse")):
+            os._exit(7)
         return real_getaddrinfo("127.0.0.1", port, *args, **kwargs)
 
     socket.getaddrinfo = getaddrinfo
+
+    if mode == "exit-after-post":
+        import requests
+
+        real_post = requests.post
+
+        def post(url, *args, **kwargs):
+            response = real_post(url, *args, **kwargs)
+            if first and urlsplit(url).hostname == "failover.localhost":
+                os._exit(7)  # HTTP 服务端已响应，向父进程写 stdout 回执前退出。
+            return response
+
+        requests.post = post
 ''')
         return marker
 
@@ -453,6 +471,7 @@ os.register_at_fork(after_in_child=block_in_fork)
 sender = Sender(RetryConfig(max_retries=0), timeout=3)
 assert sender.send_text({url!r}, "spawned") == (True, None)
 [pid] = spawned
+assert os.getsid(pid) == os.getpgid(pid) == pid, "HTTP worker did not leave the caller's session"
 sender.close()
 try:
     os.waitpid(pid, os.WNOHANG)

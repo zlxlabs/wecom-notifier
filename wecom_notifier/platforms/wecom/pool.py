@@ -13,8 +13,8 @@ from wecom_notifier.platforms.wecom.constants import (
     _MAX_BYTES_PER_TEXT, MAX_BYTES_PER_MESSAGE,
 )
 from wecom_notifier.platforms.wecom.adapter import WeComSenderAdapter, WeComMessageConverter
+from wecom_notifier.platforms.wecom import sender as sender_module
 from wecom_notifier.platforms.wecom.models import Message
-from wecom_notifier.core.webhook_identity import webhook_identity
 
 if TYPE_CHECKING:
     from wecom_notifier.platforms.wecom.resource import WebhookResource
@@ -82,6 +82,19 @@ class WeComWebhookPool(WebhookPoolBase):
         """
         return msg_type == MSG_TYPE_IMAGE
 
+    @property
+    def _rate_limit_max_retries(self):
+        return sender_module.RATE_LIMIT_MAX_RETRIES
+
+    def _send_attempt(self, webhook, send):
+        sender = self._native_sender
+        scope = getattr(type(sender), "_delivery_scope", None)
+        if scope is None:
+            return super()._send_attempt(webhook, send)
+        with scope(sender, webhook.rate_limiter) as delivery:
+            success, error = send(webhook.url)
+            return success, error, delivery.failure_kind
+
     def _post_send_hook(self, message: Message, used_webhooks: Set[str]) -> bool:
         """
         发送后钩子 - 处理企微的 @all workaround
@@ -94,34 +107,12 @@ class WeComWebhookPool(WebhookPoolBase):
 
         self.logger.debug(f"Sending @all workaround for message {message.id}")
 
-        try:
-            webhook = self._select_best_webhook()
-            webhook.rate_limiter.acquire()
-            # 配额等待可能跨过停机超时。send_mention_all 还会在 _send_request 入口再查一次。
-            if self._should_abort_current_message():
-                return False
-
-            # 使用原生 sender 的 send_mention_all 方法
-            success, error = self._native_sender.send_mention_all(webhook.url)
-
-            if success:
-                webhook.mark_success()
-                used_webhooks.add(webhook.url)
-                return True
-            else:
-                webhook.mark_failure()
-                safe_error = error or "send failed"
-                self.logger.error(
-                    f"@all workaround failed for message {message.id} via "
-                    f"webhook_id={webhook_identity(webhook.url)}: {safe_error}"
-                )
-                return False
-
-        except Exception as e:
-            self.logger.error(
-                f"@all workaround failed with exception ({type(e).__name__})"
-            )
+        url, error = self._send_with_failover(self._native_sender.send_mention_all)
+        if url is None:
+            self.logger.error(f"@all workaround failed for message {message.id}: {error}")
             return False
+        used_webhooks.add(url)
+        return True
 
     def _build_message_metadata(self, message: Message, segment_index: int) -> dict:
         """
