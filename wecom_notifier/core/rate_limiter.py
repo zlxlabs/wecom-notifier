@@ -28,8 +28,8 @@ class RateLimiter:
         self.lock = threading.Lock()
         self.lockout_until = 0.0  # 单调时钟上的服务端解锁时刻
 
-    def acquire(self, *, stop_flag=None, blocking=True):
-        """获取配额；不等待或等待被打断时返回 False，成功照常返回 None。"""
+    def acquire(self, *, wait_for_result=None, blocking=True):
+        """获取配额；不等待或消息已终态时返回 False，成功照常返回 None。"""
         while True:
             with self.lock:
                 now = time.monotonic()
@@ -40,10 +40,14 @@ class RateLimiter:
 
             if not blocking:
                 return False
-            if stop_flag is None:
+            if wait_for_result is None:
                 time.sleep(delay)
-            elif stop_flag.wait(delay):
+            elif wait_for_result(delay):
                 return False
+
+    def try_acquire(self) -> bool:
+        """原子地尝试占用配额，不等待。"""
+        return self.acquire(blocking=False) is not False
 
     def _clean_expired_timestamps(self, now: float) -> None:
         while self.timestamps and now >= self.timestamps[0] + self.time_window:

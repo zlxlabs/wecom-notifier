@@ -131,7 +131,7 @@ class WebhookManager:
         if abort_scope is None:
             return self._process_message_body(message, result)
         with abort_scope(native_sender, lambda: result.wait(0)), native_sender._delivery_scope(
-            self.rate_limiter, self._stop_flag
+            self.rate_limiter, result.wait
         ):
             return self._process_message_body(message, result)
 
@@ -149,7 +149,7 @@ class WebhookManager:
                 if result.wait(0):
                     return None
                 alert_msg = self.content_moderator.create_block_alert(message.content, message.id)
-                if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+                if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
                     return "Stopped while waiting for webhook quota"
                 if result.wait(0):
                     return None
@@ -168,7 +168,7 @@ class WebhookManager:
         for i, segment in enumerate(segments):
             if result.wait(0):
                 return None
-            if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+            if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
                 return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None
@@ -199,7 +199,7 @@ class WebhookManager:
         if message.needs_mention_all_workaround():
             self.logger.debug(f"Sending @all workaround for message {message.id}")
 
-            if self.rate_limiter.acquire(stop_flag=self._stop_flag) is False:
+            if self.rate_limiter.acquire(wait_for_result=result.wait) is False:
                 return "Stopped while waiting for webhook quota"
             if result.wait(0):
                 return None

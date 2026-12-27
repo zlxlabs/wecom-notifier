@@ -8,6 +8,8 @@ import pytest
 import requests
 
 from wecom_notifier.core import pool_base, rate_limiter
+from wecom_notifier.core.models import SendResult
+from wecom_notifier.core.protocols import RateLimiterProtocol
 from wecom_notifier.core.rate_limiter import RateLimiter
 from wecom_notifier.platforms.wecom import resource, sender
 from wecom_notifier.platforms.wecom.notifier import WeComNotifier
@@ -51,8 +53,9 @@ def test_wall_clock_jump_does_not_change_quota_or_cooldown(monkeypatch, jump):
         pool = notifier._get_or_create_pool([A])
         pool.resources[:] = [webhook]
         wait = Mock(side_effect=lambda delay: advance(delay) or False)
-        monkeypatch.setattr(pool._stop_flag, "wait", wait)
-        assert pool._select_best_webhook() is webhook
+        result = SendResult("wall-clock-jump")
+        monkeypatch.setattr(result, "wait", lambda delay: wait(delay) if delay else False)
+        assert pool._select_best_webhook(result) is webhook
         wait.assert_called_once_with(10)
 
 
@@ -139,33 +142,121 @@ def test_pool_switches_immediately_and_drains_on_stop(script, monkeypatch, menti
 @pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize("retries, stop", [(1, False), (0, False), (1, True)])
 def test_one_url_retry_budget_and_stop(script, monkeypatch, pooled, retries, stop):
-    duration = 2 if stop or not retries else 0.02
+    duration = 2 if not retries else 0.02
     monkeypatch.setattr(sender, "RATE_LIMIT_WAIT_TIME", duration)
     monkeypatch.setattr(sender, "RATE_LIMIT_MAX_RETRIES", retries)
     received = Event()
 
     def rate_limited():
         received.set()
+        if stop:
+            assert worker._stop_flag.wait(1)  # 在本队列已收到停机信号后，才收到 45009。
         return 45009
 
-    posts = script([rate_limited, 0])
+    posts = script([rate_limited, 0, 0])
     with WeComNotifier(max_retries=0) as notifier:
         target = [A] if pooled else A
+        worker = notifier._get_or_create_pool(target) if pooled else notifier._get_or_create_manager(target)
         start = time.monotonic()
         result = notifier.send_text(target, "retry")
         assert received.wait(0.5)
         if stop:
+            queued = notifier.send_text(target, "queued")
             stop_start = time.monotonic()
             assert notifier.stop_all() == (True, None)
             assert time.monotonic() - stop_start < 0.5
+            assert queued.wait(0) and queued.is_success()
+            assert posts[-1][1]["text"]["content"] == "queued"
         assert result.wait(0.5)
-        assert result.is_success() == bool(retries and not stop)
-        assert len(posts) == (2 if result.is_success() else 1)
+        assert result.is_success() == bool(retries)
+        assert len(posts) == 1 + retries + int(stop)
         if result.is_success():
             assert time.monotonic() - start >= duration
             assert posts[0] == posts[1]
         else:
             assert notifier.rate_limiters[A].get_available_count() == 0
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_stop_timeout_wakes_rate_limit_wait_and_prevents_posts(script, monkeypatch, pooled):
+    monkeypatch.setattr(sender, "RATE_LIMIT_WAIT_TIME", 65)
+    posts = script([45009])
+    entered_wait = Event()
+    original_wait = SendResult.wait
+
+    def observe_wait(result, timeout=None):
+        if timeout and timeout > 60:
+            entered_wait.set()
+        return original_wait(result, timeout)
+
+    monkeypatch.setattr(SendResult, "wait", observe_wait)
+    with WeComNotifier(max_retries=0) as notifier:
+        target = [A] if pooled else A
+        result = notifier.send_text(target, "blocked")
+        assert entered_wait.wait(0.5)
+        queued = notifier.send_text(target, "queued")
+        if pooled:
+            thread = notifier.webhook_pools[notifier._make_pool_key(target)].scheduler_thread
+        else:
+            thread = notifier.webhook_managers[A].worker_thread
+        join = thread.join
+        # 仍实际等待调度线程；只缩短排空期限，不代替发布结果或唤醒。
+        with monkeypatch.context() as patch:
+            patch.setattr(thread, "join", lambda timeout: join(0.05))
+            outcome = notifier.stop_all()
+        assert outcome == (False, "Worker stopped before message completed")
+        for pending in (result, queued):
+            assert pending.wait(0) and not pending.is_success() and pending.error == outcome[1]
+        join(0.5)
+        assert not thread.is_alive()
+        assert posts == [(A, {"msgtype": "text", "text": {"content": "blocked"}})]
+
+
+@pytest.mark.parametrize("legacy_timestamp, code", [(None, 0), (100.125, 0), (None, 45009)])
+def test_pool_accepts_legacy_rate_limiter_protocol(script, monkeypatch, legacy_timestamp, code):
+    quota_ready = False
+    waits, acquisitions = [], []
+
+    class LegacyLimiter:
+        def acquire(self):
+            assert quota_ready
+            acquisitions.append(A)
+
+        def get_available_count(self):
+            return int(quota_ready)
+
+        def is_available_now(self):
+            return quota_ready
+
+    limiter = LegacyLimiter()
+    assert isinstance(limiter, RateLimiterProtocol)
+    if legacy_timestamp is not None:
+        limiter.get_next_available_time = lambda: legacy_timestamp
+        monkeypatch.setattr(pool_base, "time", SimpleNamespace(time=lambda: 100))
+
+    original_wait = SendResult.wait
+
+    def release_quota_on_wait(result, timeout=None):
+        nonlocal quota_ready
+        if timeout and timeout < 1:
+            waits.append(timeout)
+            quota_ready = True
+            return False
+        return original_wait(result, timeout)
+
+    monkeypatch.setattr(SendResult, "wait", release_quota_on_wait)
+    posts = script([code])
+    with WeComNotifier(max_retries=0) as notifier:
+        pool = notifier._get_or_create_pool([A])
+        pool.resources[0].rate_limiter = limiter
+        result = notifier.send_text([A], "legacy")
+        assert result.wait(1) and result.is_success() == (code == 0)
+        if code:
+            assert "45009" in result.error
+            assert pool.resources[0].consecutive_failures == 1
+    assert waits == [0.05 if legacy_timestamp is None else 0.125]
+    assert acquisitions == [A]
+    assert [url for url, _ in posts] == [A]
 
 
 def test_all_locked_pool_waits_for_earliest_unlock_only_up_to_budget(script, monkeypatch):
@@ -185,7 +276,10 @@ def test_all_locked_pool_waits_for_earliest_unlock_only_up_to_budget(script, mon
         pool = notifier._get_or_create_pool([A, B])
         pool.resources[0].rate_limiter.acquire()  # B 排在前面，B 也最早解锁。
         wait = Mock(side_effect=advance)
-        monkeypatch.setattr(pool._stop_flag, "wait", wait)
+        original_wait = SendResult.wait
+        monkeypatch.setattr(SendResult, "wait", lambda result, timeout: (
+            wait(timeout) if timeout > 1 else original_wait(result, timeout)
+        ))
         result = notifier.send_text([A, B], "all locked")
         assert result.wait(0.5) and not result.is_success()
         assert "45009" in result.error

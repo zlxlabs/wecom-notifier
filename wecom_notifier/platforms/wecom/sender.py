@@ -305,10 +305,10 @@ class Sender:
             self._abort_local.should_abort = previous
 
     @contextmanager
-    def _delivery_scope(self, rate_limiter, stop_flag=None):
-        """队列发送绑定共享限流器；池不传 stop_flag，由池接管 45009 重试。"""
+    def _delivery_scope(self, rate_limiter, wait_for_result=None):
+        """队列绑定共享限流器；池不传等待回调，由池接管 45009 重试。"""
         previous = getattr(self._abort_local, "delivery", None)
-        delivery = SimpleNamespace(limiter=rate_limiter, stop_flag=stop_flag, failure_kind=None)
+        delivery = SimpleNamespace(limiter=rate_limiter, wait_for_result=wait_for_result, failure_kind=None)
         self._abort_local.delivery = delivery
         try:
             yield delivery
@@ -494,16 +494,19 @@ class Sender:
                     )
 
                     if delivery is not None:
-                        delivery.failure_kind = "rate_limit"
-                        delivery.limiter.mark_server_rate_limited(RATE_LIMIT_WAIT_TIME)
-                        if delivery.stop_flag is None:
+                        mark = getattr(delivery.limiter, "mark_server_rate_limited", None)
+                        if mark is not None:
+                            mark(RATE_LIMIT_WAIT_TIME)
+                            delivery.failure_kind = "rate_limit"
+                        # 旧限流器不能锁定配额：交给池按普通可换址失败处理。
+                        if delivery.wait_for_result is None:
                             return False, str(error)
 
                     if rate_limit_retry_count < RATE_LIMIT_MAX_RETRIES:
                         rate_limit_retry_count += 1
                         if delivery is None:
                             time.sleep(RATE_LIMIT_WAIT_TIME)
-                        elif delivery.limiter.acquire(stop_flag=delivery.stop_flag) is False:
+                        elif delivery.limiter.acquire(wait_for_result=delivery.wait_for_result) is False:
                             return False, f"{error}; interrupted by stop"
                         if self._should_abort():
                             return False, "Aborted after stop timeout"

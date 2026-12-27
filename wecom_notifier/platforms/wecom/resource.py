@@ -55,7 +55,8 @@ class WebhookResource:
 
     def get_cooldown_remaining(self) -> float:
         """返回故障冷却和服务端锁定中较长的剩余秒数。"""
-        server = self.rate_limiter.get_server_lockout_remaining()
+        get_lockout = getattr(self.rate_limiter, "get_server_lockout_remaining", None)
+        server = get_lockout() if get_lockout is not None else 0.0
         if self.consecutive_failures == 0:
             return server
         elapsed = time.monotonic() - self.last_failure_time

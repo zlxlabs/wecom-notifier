@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from loguru import logger as loguru_logger
 import pytest
 
+from wecom_notifier.core.models import SendResult
 from wecom_notifier.platforms.wecom import notifier as notifier_module
 from wecom_notifier.platforms.wecom import sender as sender_module
 from wecom_notifier.platforms.wecom.models import Message
@@ -402,26 +403,29 @@ def test_pool_mention_all_aborts_after_quota_wait(monkeypatch):
                 limiter.acquire()
             pool = notifier._get_or_create_pool([url])
             entered_wait = threading.Event()
-            stop_wait = pool._stop_flag.wait
+            wait_for_result = SendResult.wait
 
-            def observe_wait(delay):
-                assert delay > 0
-                entered_wait.set()
-                return stop_wait(delay)
+            def observe_wait(result, delay=None):
+                if delay and delay > 1:
+                    entered_wait.set()
+                return wait_for_result(result, delay)
 
-            monkeypatch.setattr(pool._stop_flag, "wait", observe_wait)
+            monkeypatch.setattr(SendResult, "wait", observe_wait)
             result = notifier.send_markdown([url], "hello", mention_all=True)
             assert body.wait(2) and entered_wait.wait(2)
             assert recorded == [markdown]
             assert limiter.get_available_count() == 0
             started = time.monotonic()
-            assert notifier.stop_all() == (True, None)
-            assert time.monotonic() - started < 1
-            assert result.wait(0) and result.error == "Post-send hook failed" and result.is_success() is False
+            assert notifier.stop_all() == (False, STOP_TIMEOUT)
+            assert 4.5 <= time.monotonic() - started < 7.5
+            assert result.wait(0) and result.error == STOP_TIMEOUT and result.is_success() is False
             assert result.used_webhooks == [] and result.segment_count == 0
+            pool.scheduler_thread.join(timeout=0.5)
             assert not pool.scheduler_thread.is_alive()
             limiter.reset()
             assert recorded == [markdown]
+            assert result.error == STOP_TIMEOUT and result.is_success() is False
+            assert result.used_webhooks == [] and result.segment_count == 0
     finally:
         server.shutdown()
         server.server_close()

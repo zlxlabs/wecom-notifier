@@ -381,9 +381,11 @@ class WebhookPoolBase(ABC):
         first_error = None
         candidates = self.resources
         wait = True
-        while not self._should_abort_current_message():
+        result = self._active_result
+        assert result is not None  # 发送与附加通知都在当前消息的调度作用域内。
+        while not result.wait(0):
             try:
-                webhook = self._select_best_webhook(candidates, wait=wait)
+                webhook = self._select_best_webhook(result, candidates, wait=wait)
             except AllWebhooksUnavailableError as error:
                 return None, str(error)
             if webhook is None:
@@ -421,20 +423,39 @@ class WebhookPoolBase(ABC):
 
         return None, "stopped while waiting for webhook"
 
-    def _select_best_webhook(self, resources=None, *, wait=True) -> Optional["WebhookResource"]:
-        """选择并占用配额；必要时可中断地等待最早可发送的地址。"""
+    @staticmethod
+    def _quota_wait(limiter) -> float:
+        relative_wait = getattr(limiter, "get_wait_time", None)
+        if relative_wait is not None:
+            return relative_wait()
+        if limiter.get_available_count() > 0:
+            return 0.0
+        next_available = getattr(limiter, "get_next_available_time", None)
+        if next_available is not None:
+            return max(0.01, next_available() - time.time())
+        # 旧协议未声明下一次可用时刻；轮询计数，不在不可用时阻塞调用 acquire()。
+        return 0.05
+
+    def _select_best_webhook(self, result: SendResult, resources=None, *, wait=True) -> Optional["WebhookResource"]:
+        """选择并占用配额；已接受消息只在结果进入终态后取消等待。"""
         resources = self.resources if resources is None else resources
-        while True:
+        while not result.wait(0):
             ready = [w for w in resources if w.is_available() and w.rate_limiter.get_available_count() > 0]
             for webhook in sorted(ready, key=lambda w: w.get_priority_score(), reverse=True):
-                # 其他队列可能共享此限流器；选路快照失效时尝试其他 URL，而不是阻塞。
-                if webhook.rate_limiter.acquire(blocking=False) is not False:
+                limiter = webhook.rate_limiter
+                # 原子占位可避免共享配额选路快照失效；旧协议只保证无参数的 acquire()。
+                try_acquire = getattr(type(limiter), "try_acquire", None)
+                if try_acquire is None:
+                    limiter.acquire()
+                    return webhook
+                if try_acquire(limiter):
                     return webhook
             if not wait:
                 return None
-            delay = min(max(w.get_cooldown_remaining(), w.rate_limiter.get_wait_time()) for w in resources)
-            if delay > 0 and self._stop_flag.wait(delay):
-                raise AllWebhooksUnavailableError("Stopped while waiting for available webhook")
+            delay = min(max(w.get_cooldown_remaining(), self._quota_wait(w.rate_limiter)) for w in resources)
+            if delay > 0 and result.wait(delay):
+                break
+        raise AllWebhooksUnavailableError("Stopped while waiting for available webhook")
 
     def stop(self):
         """停止池"""
