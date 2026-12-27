@@ -16,6 +16,10 @@ if __name__ == "__main__" and sys.platform == "linux":
     if os.getppid() != int(sys.argv[1]):
         os._exit(1)
 
+if __name__ == "__main__" and os.name == "posix" and os.getsid(0) != os.getpid():
+    # 在子进程中脱离调用方进程组，避免 Popen(start_new_session=True) 禁用 posix_spawn。
+    os.setsid()
+
 import requests
 
 from .sender import _http_environment, _post
