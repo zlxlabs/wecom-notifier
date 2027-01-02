@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
-import wecom_notifier
 from wecom_notifier.core.logger import get_logger
 from wecom_notifier.core.webhook_identity import webhook_identity
 from .exceptions import (
@@ -62,7 +61,8 @@ def _http_environment():
 def _worker_environment():
     """源码树可能只通过父进程的 sys.path 可见；默认安装目录则不要压过标准库。"""
     env = os.environ.copy()
-    parent = os.path.dirname(os.path.dirname(os.path.abspath(wecom_notifier.__file__)))
+    # Resolve the parent directory of wecom_notifier/ from this module path.
+    parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     normalized = os.path.normcase(os.path.realpath(parent))
     if any(
         os.path.normcase(os.path.realpath(path)) == normalized

@@ -65,8 +65,8 @@ def test_worker_keeps_default_site_order(monkeypatch, site_kind, existing):
         site_parent = transport.site.getusersitepackages()
     else:
         site_parent = transport.site.getsitepackages()[0]
-    package_file = Path(site_parent) / "wecom_notifier" / "__init__.py"
-    monkeypatch.setattr(transport.wecom_notifier, "__file__", str(package_file))
+    module_file = Path(site_parent) / "wecom_notifier" / "platforms" / "wecom" / "sender.py"
+    monkeypatch.setattr(transport, "__file__", str(module_file))
     monkeypatch.delenv("PYTHONPATH", raising=False)
     if existing is not None:
         monkeypatch.setenv("PYTHONPATH", existing)

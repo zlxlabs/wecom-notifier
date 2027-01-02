@@ -6,8 +6,8 @@ SenderProtocol 的实现，实现新旧架构的桥接。
 """
 from typing import Any, Optional, Tuple, TYPE_CHECKING
 
-from wecom_notifier.constants import (
-    MSG_TYPE_TEXT,
+from wecom_notifier.core.constants import MSG_TYPE_TEXT
+from .constants import (
     MSG_TYPE_MARKDOWN_V2,
     MSG_TYPE_IMAGE,
 )
